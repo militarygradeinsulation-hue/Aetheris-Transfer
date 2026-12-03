@@ -12,6 +12,20 @@ import {
   getReceivedChunkIndices,
   saveChunk,
 } from '../utils/idb';
+import { OpfsChunkWriter, opfsWriterSupported } from '../utils/opfsWriter';
+
+// Disk-backed storage for vault downloads (large video/audio never sits in RAM).
+async function openOpfsWriter(): Promise<OpfsChunkWriter | null> {
+  if (!opfsWriterSupported()) return null;
+  const w = new OpfsChunkWriter();
+  try {
+    await w.write('__probe__', 0, 16, new ArrayBuffer(16));
+    await w.remove('__probe__');
+    return w;
+  } catch {
+    return null;
+  }
+}
 
 const HEADER_BYTES = 52;
 
@@ -123,24 +137,18 @@ self.onmessage = async (event: MessageEvent) => {
         return;
       }
 
-      if (streamToDisk) {
-        workerPostMessage(
-          {
-            type: 'relay-chunk-received',
-            chunkIndex: decoded.chunkIndex,
-            plainBytes: plainBuf.byteLength,
-            data: plainBuf,
-          },
-          [plainBuf]
-        );
-      } else {
-        await saveChunk(sessionId, decoded.chunkIndex, plainBuf);
-        self.postMessage({
+      // The main thread owns the destination (picked file, OPFS or IndexedDB):
+      // always hand the bytes over, zero-copy.
+      void streamToDisk;
+      workerPostMessage(
+        {
           type: 'relay-chunk-received',
           chunkIndex: decoded.chunkIndex,
           plainBytes: plainBuf.byteLength,
-        });
-      }
+          data: plainBuf,
+        },
+        [plainBuf]
+      );
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       self.postMessage({
@@ -336,9 +344,21 @@ self.onmessage = async (event: MessageEvent) => {
         throw new Error('Decryption key missing from transfer URL fragment.');
       }
 
+      // A picked save location (streamToDisk) wins; otherwise OPFS, then IndexedDB.
+      const opfs = streamToDisk ? null : await openOpfsWriter();
       const alreadySaved = streamToDisk
         ? new Set<number>()
-        : new Set(await getReceivedChunkIndices(session.id));
+        : new Set(opfs ? await opfs.receivedIndices(session.id) : await getReceivedChunkIndices(session.id));
+      if (!streamToDisk && navigator.storage?.estimate) {
+        const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+        const needed = Math.max(0, session.fileSize - alreadySaved.size * session.chunkSize);
+        if (quota > 0 && quota - usage < needed) {
+          throw new Error(
+            `Not enough browser storage for this file: needs ${Math.ceil(needed / 1048576)} MB, ` +
+              `${Math.floor(Math.max(0, quota - usage) / 1048576)} MB available.`
+          );
+        }
+      }
       const queue: number[] = [];
       for (let i = 0; i < session.totalChunks; i++) {
         if (!alreadySaved.has(i)) queue.push(i);
@@ -388,6 +408,8 @@ self.onmessage = async (event: MessageEvent) => {
                 [buf]
               );
             });
+          } else if (opfs) {
+            await opfs.write(session.id, chunkIndex, session.chunkSize, buf);
           } else {
             await saveChunk(session.id, chunkIndex, buf);
           }
@@ -434,15 +456,26 @@ self.onmessage = async (event: MessageEvent) => {
           savedToDisk: true,
         });
       } else {
-        const blob = await assembleSessionBlob(session.id, session.totalChunks, session.mimeType);
-        const prefix = await buildContiguousPrefixBlob(session.id, session.mimeType);
+        let blob: Blob;
+        let previewBlob: Blob | null;
+        if (opfs) {
+          const file = await opfs.getFile(session.id, session.fileSize);
+          const type = session.mimeType || 'application/octet-stream';
+          blob = new File([file.slice(0, session.fileSize, type)], session.fileName, { type });
+          previewBlob = blob; // Disk-backed: safe to play and seek at any size.
+        } else {
+          blob = await assembleSessionBlob(session.id, session.totalChunks, session.mimeType);
+          previewBlob = (await buildContiguousPrefixBlob(session.id, session.mimeType))?.blob ?? null;
+        }
+        if (blob.size !== session.fileSize) {
+          throw new Error(`Assembled size ${blob.size} does not match expected ${session.fileSize}.`);
+        }
         await fetch(`/api/vault/sessions/${session.id}/downloaded`, { method: 'POST' }).catch(() => {});
-
         self.postMessage({
           type: 'vault-download-done',
           blob,
           session,
-          previewBlob: prefix ? prefix.blob : null,
+          previewBlob,
           savedToDisk: false,
         });
       }

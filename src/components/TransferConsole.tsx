@@ -31,7 +31,7 @@ import {
   generateEncryptionKey,
 } from '../utils/crypto';
 import { formatBytes, formatCountdown, formatDuration } from '../utils/format';
-import { clearSessionStorage } from '../utils/idb';
+import { clearSessionStorage, forgetLibraryEntry, listLibrary, type LibraryEntry } from '../utils/idb';
 import {
   downloadFileFromVault,
   uploadFileToVault,
@@ -49,7 +49,19 @@ const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB
 type ConsoleTab = 'send' | 'receive' | 'vault';
 type ChunkSetting = number | 'auto';
 
+// Huge files: grow the chunk (power of two, max 16 MB) so the count stays under
+// 100k. The server caps a session at 200k chunks.
+function capChunkCount(chunk: number, fileSize: number): number {
+  let c = chunk;
+  while (fileSize / c > 100_000 && c < 16 * 1024 * 1024) c *= 2;
+  return c;
+}
+
 function resolveChunkSize(setting: ChunkSetting, fileSize: number, mode: TransferMode): number {
+  return capChunkCount(baseChunkSize(setting, fileSize, mode), fileSize);
+}
+
+function baseChunkSize(setting: ChunkSetting, fileSize: number, mode: TransferMode): number {
   if (typeof setting === 'number') return setting;
   if (mode === 'vault') {
     if (fileSize > 4 * 1024 * 1024 * 1024) return 12 * 1024 * 1024;
@@ -144,6 +156,18 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
   // --- Receive State ---
   const [receiveInput, setReceiveInput] = useState<string>('');
+  const [baseVersionFile, setBaseVersionFile] = useState<File | null>(null);
+  const [savedCopies, setSavedCopies] = useState<LibraryEntry[]>([]);
+  const refreshSavedCopies = useCallback(() => {
+    listLibrary().then(setSavedCopies).catch(() => setSavedCopies([]));
+  }, []);
+  useEffect(() => {
+    refreshSavedCopies();
+  }, [refreshSavedCopies]);
+  const forgetSavedCopy = async (fileName: string) => {
+    await forgetLibraryEntry(fileName).catch(() => {});
+    refreshSavedCopies();
+  };
   const [receiveKey, setReceiveKey] = useState<string | null>(null);
   const [receiveMode, setReceiveMode] = useState<TransferMode>('p2p');
   const [receiveStatus, setReceiveStatus] = useState<TransferStatus>('idle');
@@ -545,6 +569,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           onManifest: (manifest) => setReceiveManifest(manifest),
           onProgress: (info) => setReceiveProgress(info),
           onComplete: ({ blob, savedToDisk: wroteDirect }) => {
+            setTimeout(refreshSavedCopies, 500);
             if (wroteDirect) {
               setSavedToDisk(true);
             } else if (blob) {
@@ -566,6 +591,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         },
         p2pWritable
       );
+      engine.setBaseFile(baseVersionFile);
       receiverEngineRef.current = engine;
       await engine.start();
     } else {
@@ -1207,6 +1233,53 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 />
               </div>
 
+              <div>
+                <label htmlFor="rx-base" className="text-xs font-medium text-slate-700">
+                  Previous version (optional): download only what changed
+                </label>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Files you received before in this browser are reused automatically. Pick a file only if
+                  your previous version came from somewhere else.
+                </p>
+                <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                  <input
+                    id="rx-base"
+                    type="file"
+                    disabled={receiveStatus !== 'idle' && receiveStatus !== 'error'}
+                    onChange={(e) => setBaseVersionFile(e.target.files?.[0] ?? null)}
+                    className="block text-sm text-slate-700 file:mr-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-3 file:py-2 file:text-sm file:font-medium file:text-slate-800 hover:file:bg-slate-50"
+                  />
+                  {baseVersionFile && (
+                    <span className="text-xs text-slate-500">
+                      Reusing matching data from {baseVersionFile.name}
+                    </span>
+                  )}
+                </div>
+                {savedCopies.length > 0 && (
+                  <details className="mt-2 text-xs text-slate-600">
+                    <summary className="cursor-pointer select-none">
+                      Saved copies in this browser ({savedCopies.length},{' '}
+                      {formatBytes(savedCopies.reduce((n, c) => n + c.fileSize, 0))})
+                    </summary>
+                    <ul className="mt-1.5 space-y-1">
+                      {savedCopies.map((c) => (
+                        <li key={c.fileName} className="flex items-center justify-between gap-3">
+                          <span className="truncate font-mono">
+                            {c.fileName} · {formatBytes(c.fileSize)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void forgetSavedCopy(c.fileName)}
+                            className="shrink-0 rounded border border-slate-200 px-2 py-0.5 hover:bg-slate-50 cursor-pointer"
+                          >
+                            Forget
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </div>
               {supportsFileSystemAccess && (
                 <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
                   <input

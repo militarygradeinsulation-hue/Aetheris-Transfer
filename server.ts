@@ -253,6 +253,28 @@ async function startServer() {
     });
   });
 
+  // --- ICE / TURN configuration ---
+  // TURN_URLS: comma-separated (e.g. "turn:turn.example.com:3478,turns:turn.example.com:5349").
+  // Without TURN, peers behind symmetric NAT fall back to the slower HTTP relay.
+  app.get('/api/ice-config', (_req: Request, res: Response) => {
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+    ];
+    const turnUrls = (process.env.TURN_URLS || '')
+      .split(',')
+      .map((u) => u.trim())
+      .filter((u) => /^turns?:/.test(u));
+    if (turnUrls.length > 0) {
+      iceServers.push({
+        urls: turnUrls,
+        username: process.env.TURN_USERNAME || undefined,
+        credential: process.env.TURN_CREDENTIAL || undefined,
+      });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ iceServers });
+  });
+
   app.get('/api/vault/capacity', async (_req: Request, res: Response) => {
     const vaultCapacity = await getVaultCapacity();
     res.json({

@@ -1,9 +1,27 @@
 import type { FileManifest } from '../types/transfer';
 
 const DB_NAME = 'aetheris-transfer-db';
-const DB_VERSION = 1;
+const DB_VERSION = 3;
 const CHUNK_STORE = 'chunks';
 const MANIFEST_STORE = 'manifests';
+const LIBRARY_STORE = 'library';
+// Bitset of chunks written to an OPFS session file (resume state for disk-backed sessions).
+const RECEIVED_STORE = 'received';
+// Completed files kept for delta sync. Oldest beyond this are evicted.
+const MAX_LIBRARY_ENTRIES = 20;
+
+/** Last completed copy of a file, keyed by file name. Its chunks stay in CHUNK_STORE. */
+export interface LibraryEntry {
+  fileName: string;
+  sessionId: string;
+  fileSize: number;
+  chunkSize: number;
+  totalChunks: number;
+  mimeType: string;
+  completedAt: number;
+  /** Where the bytes live. Missing = legacy IndexedDB chunks. */
+  storage?: 'opfs' | 'idb';
+}
 
 interface StoredChunk {
   id: string;
@@ -12,6 +30,7 @@ interface StoredChunk {
   data: ArrayBuffer;
 }
 
+// One shared connection. Opening IndexedDB per chunk cost a full open handshake on every write.
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 function openDb(): Promise<IDBDatabase> {
@@ -27,14 +46,20 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(MANIFEST_STORE)) {
         db.createObjectStore(MANIFEST_STORE, { keyPath: 'sessionId' });
       }
+      if (!db.objectStoreNames.contains(LIBRARY_STORE)) {
+        db.createObjectStore(LIBRARY_STORE, { keyPath: 'fileName' });
+      }
+      if (!db.objectStoreNames.contains(RECEIVED_STORE)) {
+        db.createObjectStore(RECEIVED_STORE, { keyPath: 'sessionId' });
+      }
     };
     req.onsuccess = () => {
       const db = req.result;
-      db.onversionchange = () => {
-        db.close();
+      db.onclose = () => {
         dbPromise = null;
       };
-      db.onclose = () => {
+      db.onversionchange = () => {
+        db.close();
         dbPromise = null;
       };
       resolve(db);
@@ -176,10 +201,12 @@ export async function buildContiguousPrefixBlob(
 }
 
 export async function clearSessionStorage(sessionId: string): Promise<void> {
+  await removeOpfsSessionFile(sessionId).catch(() => {});
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction([CHUNK_STORE, MANIFEST_STORE], 'readwrite');
+    const tx = db.transaction([CHUNK_STORE, MANIFEST_STORE, RECEIVED_STORE], 'readwrite');
     tx.objectStore(MANIFEST_STORE).delete(sessionId);
+    tx.objectStore(RECEIVED_STORE).delete(sessionId);
     const index = tx.objectStore(CHUNK_STORE).index('by_session');
     const req = index.openKeyCursor(IDBKeyRange.only(sessionId));
     req.onsuccess = () => {
@@ -192,4 +219,138 @@ export async function clearSessionStorage(sessionId: string): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+/** Read several chunks in one transaction. Missing chunks come back undefined. */
+export async function getChunks(
+  sessionId: string,
+  indices: number[]
+): Promise<Array<ArrayBuffer | undefined>> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CHUNK_STORE, 'readonly');
+    const store = tx.objectStore(CHUNK_STORE);
+    const out: Array<ArrayBuffer | undefined> = new Array(indices.length);
+    indices.forEach((idx, i) => {
+      const req = store.get(`${sessionId}:${idx}`);
+      req.onsuccess = () => {
+        out[i] = (req.result as StoredChunk | undefined)?.data;
+      };
+    });
+    tx.oncomplete = () => resolve(out);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getLibraryEntry(fileName: string): Promise<LibraryEntry | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LIBRARY_STORE, 'readonly');
+    const req = tx.objectStore(LIBRARY_STORE).get(fileName);
+    req.onsuccess = () => resolve((req.result as LibraryEntry | undefined) ?? null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function listLibrary(): Promise<LibraryEntry[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LIBRARY_STORE, 'readonly');
+    const req = tx.objectStore(LIBRARY_STORE).getAll();
+    req.onsuccess = () =>
+      resolve((req.result as LibraryEntry[]).sort((a, b) => b.completedAt - a.completedAt));
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function deleteLibraryRecord(fileName: string): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(LIBRARY_STORE, 'readwrite');
+    tx.objectStore(LIBRARY_STORE).delete(fileName);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+/** Remove a saved copy and free its chunks. */
+export async function forgetLibraryEntry(fileName: string): Promise<void> {
+  const entry = await getLibraryEntry(fileName);
+  await deleteLibraryRecord(fileName);
+  if (entry) await clearSessionStorage(entry.sessionId);
+}
+
+/**
+ * Record a completed file as the newest copy of its name. Frees the chunks of the
+ * copy it replaces and evicts the oldest entries beyond the cap.
+ */
+export async function rememberCompletedFile(entry: LibraryEntry, maxTotalBytes = Infinity): Promise<void> {
+  const previous = await getLibraryEntry(entry.fileName);
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(LIBRARY_STORE, 'readwrite');
+    tx.objectStore(LIBRARY_STORE).put(entry);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  if (previous && previous.sessionId !== entry.sessionId) {
+    await clearSessionStorage(previous.sessionId).catch(() => {});
+  }
+  const all = await listLibrary();
+  let total = 0;
+  for (let i = 0; i < all.length; i++) {
+    total += all[i].fileSize;
+    // Always keep the newest; evict older copies past the count or byte cap.
+    if (i > 0 && (i >= MAX_LIBRARY_ENTRIES || total > maxTotalBytes)) {
+      await forgetLibraryEntry(all[i].fileName).catch(() => {});
+    }
+  }
+}
+
+// --- Disk-backed (OPFS) session files ---
+
+export const OPFS_DIR = 'aetheris-rx';
+
+export function opfsFileName(sessionId: string): string {
+  return `${sessionId}.bin`;
+}
+
+export async function getOpfsDir(): Promise<FileSystemDirectoryHandle> {
+  const root = await navigator.storage.getDirectory();
+  return root.getDirectoryHandle(OPFS_DIR, { create: true });
+}
+
+export async function removeOpfsSessionFile(sessionId: string): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return;
+  const dir = await getOpfsDir();
+  await dir.removeEntry(opfsFileName(sessionId)).catch(() => {});
+}
+
+export async function getReceivedBitmap(sessionId: string): Promise<Uint8Array | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(RECEIVED_STORE, 'readonly');
+    const req = tx.objectStore(RECEIVED_STORE).get(sessionId);
+    req.onsuccess = () => resolve((req.result as { bits: Uint8Array } | undefined)?.bits ?? null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function putReceivedBitmap(sessionId: string, bits: Uint8Array): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(RECEIVED_STORE, 'readwrite', { durability: 'relaxed' });
+    tx.objectStore(RECEIVED_STORE).put({ sessionId, bits });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export function bitmapToIndices(bits: Uint8Array | null): number[] {
+  const out: number[] = [];
+  if (!bits) return out;
+  for (let i = 0; i < bits.length * 8; i++) {
+    if (bits[i >> 3] & (1 << (i & 7))) out.push(i);
+  }
+  return out;
 }
