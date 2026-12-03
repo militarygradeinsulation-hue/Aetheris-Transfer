@@ -101,9 +101,12 @@ export async function saveChunk(sessionId: string, chunkIndex: number, data: Arr
     data,
   };
   await new Promise<void>((resolve, reject) => {
-    // Relaxed durability skips the per-commit fsync. Chunks are hash-verified and
-    // re-fetchable, so a lost write on power failure only costs a resend.
-    const tx = db.transaction(CHUNK_STORE, 'readwrite', { durability: 'relaxed' });
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction(CHUNK_STORE, 'readwrite', { durability: 'relaxed' });
+    } catch {
+      tx = db.transaction(CHUNK_STORE, 'readwrite');
+    }
     tx.objectStore(CHUNK_STORE).put(record);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);

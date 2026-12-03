@@ -65,9 +65,9 @@ const WEBRTC_MAX_SLICE_BYTES = 256 * 1024;
 // Per-lane send buffer. Chrome closes a channel above 16 MB buffered, so stay well below.
 const WEBRTC_HIGH_WATER_MARK = 8 * 1024 * 1024;
 const WEBRTC_LOW_WATER_MARK = 2 * 1024 * 1024;
-const WS_HIGH_WATER_MARK = 4 * 1024 * 1024;
-const WEBRTC_CONNECT_TIMEOUT_MS = 5000;
-const WS_FALLBACK_TIMEOUT_MS = 2000;
+const WS_HIGH_WATER_MARK = 8 * 1024 * 1024;
+const WEBRTC_CONNECT_TIMEOUT_MS = 3500;
+const WS_FALLBACK_TIMEOUT_MS = 800;
 
 interface PreparedChunk {
   chunkIndex: number;
@@ -79,6 +79,12 @@ interface PreparedChunk {
 }
 
 export type ActiveTransport = 'webrtc' | 'ws-relay' | 'http-relay';
+
+export interface SaveFileWritable {
+  write: (data: { type: 'write'; position: number; data: ArrayBuffer | Uint8Array }) => Promise<void>;
+  close: () => Promise<void>;
+  abort?: () => Promise<void>;
+}
 
 export interface EngineCallbacks {
   onStatus: (status: TransferStatus, detail?: string) => void;
@@ -96,7 +102,7 @@ export interface EngineCallbacks {
     retriedChunks: number;
   }) => void;
   onManifest?: (manifest: FileManifest) => void;
-  onComplete?: (result: { blob?: Blob; verified: boolean }) => void;
+  onComplete?: (result: { blob?: Blob; verified: boolean; savedToDisk?: boolean }) => void;
   onError: (message: string) => void;
 }
 
@@ -517,7 +523,7 @@ export class P2PSenderEngine {
       }
     }, WEBRTC_CONNECT_TIMEOUT_MS);
 
-    const pc = new RTCPeerConnection({ iceServers: await getIceServers() });
+    const pc = new RTCPeerConnection({ iceServers: await getIceServers(), iceCandidatePoolSize: 2 });
     this.pc = pc;
 
     pc.onicecandidate = (e) => {
@@ -950,7 +956,8 @@ export class P2PSenderEngine {
           if (idx !== -1) this.pendingQueue.splice(idx, 1);
           this.sentChunkSet.add(msg.chunkIndex);
           this.bytesSent += Number(msg.plainBytes || 0);
-          const metric = this.laneMetrics[0];
+          const laneIdx = Number(msg.laneId || 0);
+          const metric = this.laneMetrics[laneIdx] ?? this.laneMetrics[0];
           if (metric) {
             metric.bytesTransferred += Number(msg.plainBytes || 0);
             metric.activeChunk = msg.chunkIndex;
@@ -1085,12 +1092,14 @@ export class P2PReceiverEngine {
   private worker: Worker | null = null;
   private httpFetchQueue: number[] = [];
   private httpFetching = false;
+  private diskWriteChain: Promise<void> = Promise.resolve();
   private wakeLock: { release: () => Promise<void> } | null = null;
 
   constructor(
     private sessionId: string,
     private keyBase64Url: string | null,
-    private callbacks: EngineCallbacks
+    private callbacks: EngineCallbacks,
+    private saveWritable: SaveFileWritable | null = null
   ) {
     this.signaling = new DualSignalingClient(sessionId, 'receiver', {
       onChannelChange: (ch) => this.callbacks.onSignalingChange?.(ch),
@@ -1181,7 +1190,7 @@ export class P2PReceiverEngine {
     this.callbacks.onTransportChange?.('webrtc');
     this.callbacks.onStatus('connecting', 'Negotiating direct WebRTC peer connection');
 
-    const pc = new RTCPeerConnection({ iceServers: await getIceServers() });
+    const pc = new RTCPeerConnection({ iceServers: await getIceServers(), iceCandidatePoolSize: 2 });
     this.pc = pc;
 
     pc.onicecandidate = (e) => {
@@ -1250,12 +1259,16 @@ export class P2PReceiverEngine {
         await saveManifest(manifest);
         this.callbacks.onManifest?.(manifest);
 
-        const alreadyReceived = await getReceivedChunkIndices(manifest.sessionId);
-        try {
-          await ensureCapacity(Math.max(0, manifest.fileSize - alreadyReceived.length * manifest.chunkSize));
-        } catch (err) {
-          this.callbacks.onError(err instanceof Error ? err.message : 'Not enough storage.');
-          return;
+        const alreadyReceived = this.saveWritable
+          ? []
+          : await getReceivedChunkIndices(manifest.sessionId);
+        if (!this.saveWritable) {
+          try {
+            await ensureCapacity(Math.max(0, manifest.fileSize - alreadyReceived.length * manifest.chunkSize));
+          } catch (err) {
+            this.callbacks.onError(err instanceof Error ? err.message : 'Not enough storage.');
+            return;
+          }
         }
         this.verifiedSet = new Set(alreadyReceived);
         this.bytesReceived = Math.min(manifest.fileSize, alreadyReceived.length * manifest.chunkSize);
@@ -1401,7 +1414,7 @@ export class P2PReceiverEngine {
       const len = Math.min(manifest.chunkSize, manifest.fileSize - idx * manifest.chunkSize);
       try {
         const data = await readBaseRange(base, offset, offset + len);
-        await saveChunk(manifest.sessionId, idx, manifest.chunkSize, data.buffer);
+        await this.persistVerifiedChunk(idx, data.buffer);
       } catch {
         continue; // This chunk will be downloaded instead.
       }
@@ -1435,74 +1448,107 @@ export class P2PReceiverEngine {
     return this.worker;
   }
 
+  private persistVerifiedChunk(chunkIndex: number, plainBuf: ArrayBuffer): Promise<void> {
+    if (!this.manifest) return Promise.resolve();
+    const sessionId = this.manifest.sessionId;
+    const position = chunkIndex * this.manifest.chunkSize;
+    if (this.saveWritable) {
+      const writable = this.saveWritable;
+      this.diskWriteChain = this.diskWriteChain.then(() =>
+        writable.write({ type: 'write', position, data: plainBuf })
+      );
+      return this.diskWriteChain;
+    }
+    return saveChunk(sessionId, chunkIndex, this.manifest.chunkSize, plainBuf);
+  }
+
   private async drainHttpFetchQueue(): Promise<void> {
     if (this.httpFetching || this.cancelled || !this.manifest) return;
     this.httpFetching = true;
 
     try {
       const worker = this.ensureWorker();
-      while (this.httpFetchQueue.length > 0 && !this.cancelled && this.manifest) {
-        const chunkIndex = this.httpFetchQueue.shift()!;
-        if (this.verifiedSet.has(chunkIndex)) continue;
+      const concurrency = Math.max(1, Math.min(6, this.manifest.parallelLanes || 4));
+      const streamToDisk = Boolean(this.saveWritable);
 
-        await new Promise<void>((resolve) => {
-          const onMsg = (event: MessageEvent) => {
-            const m = event.data;
-            if (!m) return;
-            if (m.type === 'relay-chunk-received' && m.chunkIndex === chunkIndex) {
-              worker.removeEventListener('message', onMsg);
-              void (async () => {
-              try {
-                await saveChunk(this.manifest!.sessionId, chunkIndex, this.manifest!.chunkSize, m.data as ArrayBuffer);
-              } catch {
-                this.retriedCount += 1;
-                this.sendControl({ type: 'chunk-nack', chunkIndex });
-                resolve();
-                return;
+      const runners = Array.from({ length: concurrency }, async (_, laneIdx) => {
+        while (this.httpFetchQueue.length > 0 && !this.cancelled && this.manifest) {
+          const chunkIndex = this.httpFetchQueue.shift();
+          if (chunkIndex === undefined) break;
+          if (this.verifiedSet.has(chunkIndex)) continue;
+
+          const result = await new Promise<{
+            ok: boolean;
+            plainBytes: number;
+            data?: ArrayBuffer;
+          }>((resolve) => {
+            const onMsg = (event: MessageEvent) => {
+              const m = event.data;
+              if (!m) return;
+              if (m.type === 'relay-chunk-received' && m.chunkIndex === chunkIndex) {
+                worker.removeEventListener('message', onMsg);
+                resolve({
+                  ok: true,
+                  plainBytes: Number(m.plainBytes || 0),
+                  data: m.data as ArrayBuffer | undefined,
+                });
+              } else if (m.type === 'relay-chunk-nack' && m.chunkIndex === chunkIndex) {
+                worker.removeEventListener('message', onMsg);
+                resolve({ ok: false, plainBytes: 0 });
               }
-              if (!this.verifiedSet.has(chunkIndex)) {
-                this.verifiedSet.add(chunkIndex);
-                this.bytesReceived += Number(m.plainBytes || 0);
-              }
-              this.laneBytes.set(0, (this.laneBytes.get(0) || 0) + Number(m.plainBytes || 0));
-              if (
-                this.verifiedSet.size % 4 === 0 ||
-                this.verifiedSet.size === this.manifest!.totalChunks
-              ) {
-                this.sendControl({ type: 'chunk-ack', verifiedCount: this.verifiedSet.size });
-              }
-              this.emitProgress();
-              resolve();
-              })();
-            } else if (m.type === 'relay-chunk-nack' && m.chunkIndex === chunkIndex) {
-              worker.removeEventListener('message', onMsg);
-              this.retriedCount += 1;
-              this.sendControl({ type: 'chunk-nack', chunkIndex });
-              resolve();
-            } else if (m.type === 'error') {
-              worker.removeEventListener('message', onMsg);
-              this.retriedCount += 1;
-              this.sendControl({ type: 'chunk-nack', chunkIndex });
-              resolve();
-            }
-          };
-          worker.addEventListener('message', onMsg);
-          worker.postMessage({
-            type: 'http-relay-fetch',
-            sessionId: this.manifest!.sessionId,
-            chunkIndex,
-            encrypted: this.manifest!.encrypted,
-            exportedKey: this.keyBase64Url,
-            ivBase: this.manifest!.ivBase,
+            };
+            worker.addEventListener('message', onMsg);
+            worker.postMessage({
+              type: 'http-relay-fetch',
+              sessionId: this.manifest!.sessionId,
+              chunkIndex,
+              encrypted: this.manifest!.encrypted,
+              exportedKey: this.keyBase64Url,
+              ivBase: this.manifest!.ivBase,
+              streamToDisk,
+            });
           });
-        });
 
-        if (this.verifiedSet.size === this.manifest.totalChunks || this.senderCompletedSignal) {
-          await this.tryFinalize();
+          if (!result.ok) {
+            this.retriedCount += 1;
+            this.sendControl({ type: 'chunk-nack', chunkIndex });
+            continue;
+          }
+
+          try {
+            if (!result.data) throw new Error('Relay chunk arrived without data.');
+            await this.persistVerifiedChunk(chunkIndex, result.data);
+          } catch {
+            this.retriedCount += 1;
+            this.sendControl({ type: 'chunk-nack', chunkIndex });
+            continue;
+          }
+
+          if (!this.verifiedSet.has(chunkIndex)) {
+            this.verifiedSet.add(chunkIndex);
+            this.bytesReceived += result.plainBytes;
+          }
+          this.laneBytes.set(laneIdx, (this.laneBytes.get(laneIdx) || 0) + result.plainBytes);
+          if (
+            this.verifiedSet.size % 4 === 0 ||
+            this.verifiedSet.size === this.manifest.totalChunks
+          ) {
+            this.sendControl({ type: 'chunk-ack', verifiedCount: this.verifiedSet.size });
+          }
+          this.emitProgress();
+
+          if (this.verifiedSet.size === this.manifest.totalChunks || this.senderCompletedSignal) {
+            await this.tryFinalize();
+          }
         }
-      }
+      });
+
+      await Promise.all(runners);
     } finally {
       this.httpFetching = false;
+      if (this.httpFetchQueue.length > 0 && !this.cancelled) {
+        void this.drainHttpFetchQueue();
+      }
     }
   }
 
@@ -1585,9 +1631,9 @@ export class P2PReceiverEngine {
       return;
     }
 
-    // saveChunk transfers the buffer to the storage worker: read the length first.
+    // persistVerifiedChunk may transfer the buffer to the storage worker: read the length first.
     const plainLen = plainBuf.byteLength;
-    await saveChunk(this.manifest.sessionId, decoded.chunkIndex, this.manifest.chunkSize, plainBuf);
+    await this.persistVerifiedChunk(decoded.chunkIndex, plainBuf);
     if (!this.verifiedSet.has(decoded.chunkIndex)) {
       this.verifiedSet.add(decoded.chunkIndex);
       this.bytesReceived += plainLen;
@@ -1611,6 +1657,18 @@ export class P2PReceiverEngine {
     if (this.finalizing || !this.manifest) return;
     if (this.verifiedSet.size < this.manifest.totalChunks) return;
     this.finalizing = true;
+
+    if (this.saveWritable) {
+      this.callbacks.onStatus('verifying', 'Flushing verified file stream to disk');
+      await this.diskWriteChain;
+      await this.saveWritable.close();
+      this.sendControl({ type: 'receiver-verified', verified: true });
+      void this.wakeLock?.release();
+      this.wakeLock = null;
+      this.callbacks.onStatus('completed', 'Verified file saved directly to disk');
+      this.callbacks.onComplete?.({ verified: true, savedToDisk: true });
+      return;
+    }
 
     this.callbacks.onStatus('verifying', 'Finalizing file on disk');
     const m = this.manifest;
@@ -1697,6 +1755,10 @@ export class P2PReceiverEngine {
     this.worker?.postMessage({ type: 'abort' });
     this.worker?.terminate();
     this.worker = null;
+    if (this.saveWritable && !this.finalizing) {
+      void this.saveWritable.abort?.().catch(() => {});
+      this.saveWritable = null;
+    }
     void this.wakeLock?.release();
     this.wakeLock = null;
     this.controlChannel?.close();
