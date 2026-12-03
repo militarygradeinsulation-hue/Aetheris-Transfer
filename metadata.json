@@ -1,0 +1,6 @@
+{
+  "name": "Aetheris Transfer",
+  "description": "Independent high-speed peer-to-peer WebRTC and ephemeral relay file transfer system supporting up to 50 GB per file.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

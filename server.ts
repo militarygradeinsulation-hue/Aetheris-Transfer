@@ -1,0 +1,613 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import express, { type Request, type Response } from 'express';
+import { WebSocket, WebSocketServer } from 'ws';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB specification cap
+const MAX_SINGLE_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MB per HTTP chunk upload
+const VAULT_BASE_DIR = path.resolve(os.tmpdir(), 'aetheris-vault');
+
+fs.mkdirSync(VAULT_BASE_DIR, { recursive: true });
+
+const SESSION_ID_RE = /^[a-zA-Z0-9_-]{6,48}$/;
+
+function isValidSessionId(id: unknown): id is string {
+  return typeof id === 'string' && SESSION_ID_RE.test(id);
+}
+
+function sanitizeFileName(name: string): string {
+  const base = path.basename(name || 'aetheris-file.bin');
+  return base.replace(/[^\w.\- ()[\]]+/g, '_').slice(0, 180) || 'aetheris-file.bin';
+}
+
+function resolveVaultSessionDir(sessionId: string): string | null {
+  if (!isValidSessionId(sessionId)) return null;
+  const resolved = path.resolve(VAULT_BASE_DIR, sessionId);
+  if (!resolved.startsWith(VAULT_BASE_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function resolveVaultChunkPath(sessionId: string, chunkIndex: number): string | null {
+  const sessionDir = resolveVaultSessionDir(sessionId);
+  if (!sessionDir) return null;
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 200000) return null;
+  const chunkPath = path.resolve(sessionDir, `chunk-${chunkIndex}.bin`);
+  if (!chunkPath.startsWith(sessionDir + path.sep)) return null;
+  return chunkPath;
+}
+
+interface VaultSessionRecord {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  chunkSize: number;
+  totalChunks: number;
+  uploadedChunks: Set<number>;
+  fileHash: string;
+  encrypted: boolean;
+  ivBase?: string;
+  burnAfterDownload: boolean;
+  downloadCount: number;
+  createdAt: number;
+  expiresAt: number;
+  completed: boolean;
+}
+
+const vaultSessions = new Map<string, VaultSessionRecord>();
+
+function serializeVaultSession(rec: VaultSessionRecord) {
+  return {
+    id: rec.id,
+    fileName: rec.fileName,
+    fileSize: rec.fileSize,
+    mimeType: rec.mimeType,
+    chunkSize: rec.chunkSize,
+    totalChunks: rec.totalChunks,
+    uploadedChunks: rec.uploadedChunks.size,
+    presentChunkIndices: Array.from(rec.uploadedChunks).sort((a, b) => a - b),
+    fileHash: rec.fileHash,
+    encrypted: rec.encrypted,
+    ivBase: rec.ivBase,
+    burnAfterDownload: rec.burnAfterDownload,
+    downloadCount: rec.downloadCount,
+    createdAt: rec.createdAt,
+    expiresAt: rec.expiresAt,
+    completed: rec.completed,
+  };
+}
+
+async function purgeVaultSession(sessionId: string): Promise<boolean> {
+  const existed = vaultSessions.delete(sessionId);
+  const dir = resolveVaultSessionDir(sessionId);
+  if (dir && fs.existsSync(dir)) {
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+  return existed;
+}
+
+// Background automatic deletion sweeper for expired ephemeral vault sessions
+const sweeper = setInterval(() => {
+  const now = Date.now();
+  for (const [id, rec] of vaultSessions.entries()) {
+    if (now >= rec.expiresAt) {
+      void purgeVaultSession(id);
+    }
+  }
+}, 15_000);
+sweeper.unref();
+
+// --- WebRTC Signaling Rooms ---
+interface SignalingRoom {
+  id: string;
+  sender: WebSocket | null;
+  receivers: Map<string, WebSocket>;
+  createdAt: number;
+}
+
+const signalingRooms = new Map<string, SignalingRoom>();
+
+interface SocketMeta {
+  sessionId?: string;
+  role?: 'sender' | 'receiver';
+  clientId?: string;
+}
+
+const socketMeta = new WeakMap<WebSocket, SocketMeta>();
+
+function sendWs(ws: WebSocket | null | undefined, payload: unknown) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', true);
+
+  app.use('/api/vault/sessions/:id/chunks/:index', express.raw({
+    type: 'application/octet-stream',
+    limit: MAX_SINGLE_CHUNK_BYTES,
+  }));
+
+  app.use(express.json({ limit: '2mb' }));
+
+  // --- Health & Telemetry ---
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      status: 'operational',
+      service: 'aetheris-transfer-engine',
+      timestamp: Date.now(),
+      maxFileBytes: MAX_FILE_BYTES,
+      activeSignalingRooms: signalingRooms.size,
+      activeVaultSessions: vaultSessions.size,
+      protocols: ['WebRTC-DataChannel', 'HTTPS-Chunk-Vault', 'WSS-Signaling'],
+    });
+  });
+
+  // --- Ecosystem Unified Transfer API ---
+  app.get('/api/v1/ecosystem/routes', (_req: Request, res: Response) => {
+    res.json({
+      version: 'v1',
+      baseEndpoint: '/api/v1',
+      signalingWebSocket: '/ws/signaling',
+      vaultEndpoint: '/api/vault/sessions',
+      apps: [
+        {
+          id: 'verbatim-studio',
+          name: 'The Verbatim Studio',
+          domain: '4K & ProRes Production Stems',
+          preferredTransport: 'webrtc-parallel-4x',
+          maxFileSizeBytes: MAX_FILE_BYTES,
+        },
+        {
+          id: 'clearcast-studio',
+          name: 'Clearcast Studio',
+          domain: 'Broadcast Audio & Master Deliverables',
+          preferredTransport: 'webrtc-with-vault-fallback',
+          maxFileSizeBytes: MAX_FILE_BYTES,
+        },
+        {
+          id: 'aetheris-tech',
+          name: 'Aetheris Technology',
+          domain: 'Firmware Images & Hardware CAD Archives',
+          preferredTransport: 'e2ee-sha256-verified',
+          maxFileSizeBytes: MAX_FILE_BYTES,
+        },
+        {
+          id: 'ask-intros',
+          name: 'Ask Intros',
+          domain: 'High-Bitrate Intro Reels & Press Kits',
+          preferredTransport: 'progressive-playback-stream',
+          maxFileSizeBytes: MAX_FILE_BYTES,
+        },
+      ],
+    });
+  });
+
+  app.post('/api/v1/transfers/handshake', (req: Request, res: Response) => {
+    const { appId, fileName, fileSize, mimeType, ttlSeconds } = req.body ?? {};
+    const allowedApps = new Set(['verbatim-studio', 'clearcast-studio', 'aetheris-tech', 'ask-intros']);
+
+    if (typeof appId !== 'string' || !allowedApps.has(appId)) {
+      res.status(400).json({ error: 'Unknown ecosystem application identifier.' });
+      return;
+    }
+    if (typeof fileName !== 'string' || fileName.trim().length === 0) {
+      res.status(400).json({ error: 'Valid fileName is required.' });
+      return;
+    }
+    if (typeof fileSize !== 'number' || !Number.isFinite(fileSize) || fileSize <= 0 || fileSize > MAX_FILE_BYTES) {
+      res.status(400).json({ error: 'fileSize must be between 1 byte and 50 GB.' });
+      return;
+    }
+
+    const sessionId = `aeth-${crypto.randomBytes(4).toString('hex')}`;
+    const ttl = typeof ttlSeconds === 'number' && ttlSeconds >= 60 && ttlSeconds <= 86400 ? ttlSeconds : 3600;
+
+    res.status(201).json({
+      sessionId,
+      appId,
+      fileName: sanitizeFileName(fileName),
+      fileSize,
+      mimeType: typeof mimeType === 'string' ? mimeType : 'application/octet-stream',
+      signalingPath: `/ws/signaling`,
+      vaultInitPath: `/api/vault/sessions`,
+      receivePath: `/?receive=${sessionId}`,
+      recommendedChunkBytes: fileSize > 1024 * 1024 * 1024 ? 1048576 : 524288,
+      ttlSeconds: ttl,
+      issuedAt: Date.now(),
+    });
+  });
+
+  // --- Ephemeral Relay Vault API (for offline recipients / fallback storage) ---
+  app.get('/api/vault/sessions', (_req: Request, res: Response) => {
+    const now = Date.now();
+    const list = [];
+    for (const rec of vaultSessions.values()) {
+      if (rec.expiresAt > now) {
+        list.push(serializeVaultSession(rec));
+      }
+    }
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    res.json({ sessions: list });
+  });
+
+  app.post('/api/vault/sessions', async (req: Request, res: Response) => {
+    try {
+      const body = req.body ?? {};
+      const requestedId = typeof body.id === 'string' && isValidSessionId(body.id)
+        ? body.id
+        : `aeth-${crypto.randomBytes(4).toString('hex')}`;
+
+      if (vaultSessions.has(requestedId)) {
+        res.status(409).json({ error: 'Session ID already exists.' });
+        return;
+      }
+
+      const fileName = sanitizeFileName(String(body.fileName || 'transfer.bin'));
+      const fileSize = Number(body.fileSize);
+      const chunkSize = Number(body.chunkSize || 524288);
+      const totalChunks = Number(body.totalChunks);
+      const ttlSeconds = Math.min(86400, Math.max(60, Number(body.ttlSeconds || 3600)));
+
+      if (!Number.isFinite(fileSize) || fileSize <= 0 || fileSize > MAX_FILE_BYTES) {
+        res.status(400).json({ error: 'File size exceeds 50 GB limit or is invalid.' });
+        return;
+      }
+      if (!Number.isInteger(chunkSize) || chunkSize < 16384 || chunkSize > MAX_SINGLE_CHUNK_BYTES) {
+        res.status(400).json({ error: 'Invalid chunkSize.' });
+        return;
+      }
+      if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 200000) {
+        res.status(400).json({ error: 'Invalid totalChunks count.' });
+        return;
+      }
+
+      const sessionDir = resolveVaultSessionDir(requestedId);
+      if (!sessionDir) {
+        res.status(400).json({ error: 'Invalid session ID.' });
+        return;
+      }
+      await fs.promises.mkdir(sessionDir, { recursive: true });
+
+      const now = Date.now();
+      const rec: VaultSessionRecord = {
+        id: requestedId,
+        fileName,
+        fileSize,
+        mimeType: typeof body.mimeType === 'string' ? body.mimeType.slice(0, 128) : 'application/octet-stream',
+        chunkSize,
+        totalChunks,
+        uploadedChunks: new Set<number>(),
+        fileHash: typeof body.fileHash === 'string' ? body.fileHash.slice(0, 128) : '',
+        encrypted: Boolean(body.encrypted),
+        ivBase: typeof body.ivBase === 'string' ? body.ivBase.slice(0, 64) : undefined,
+        burnAfterDownload: Boolean(body.burnAfterDownload),
+        downloadCount: 0,
+        createdAt: now,
+        expiresAt: now + ttlSeconds * 1000,
+        completed: false,
+      };
+
+      vaultSessions.set(requestedId, rec);
+      res.status(201).json({ session: serializeVaultSession(rec) });
+    } catch {
+      res.status(500).json({ error: 'Failed to initialize vault session.' });
+    }
+  });
+
+  app.get('/api/vault/sessions/:id', (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!isValidSessionId(id)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const rec = vaultSessions.get(id);
+    if (!rec || Date.now() >= rec.expiresAt) {
+      if (rec) void purgeVaultSession(id);
+      res.status(404).json({ error: 'Transfer session not found or expired.' });
+      return;
+    }
+    res.json({ session: serializeVaultSession(rec) });
+  });
+
+  app.put('/api/vault/sessions/:id/chunks/:index', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    const chunkIndex = Number(req.params.index);
+    if (!isValidSessionId(id) || !Number.isInteger(chunkIndex)) {
+      res.status(400).json({ error: 'Invalid session or chunk index.' });
+      return;
+    }
+
+    const rec = vaultSessions.get(id);
+    if (!rec || Date.now() >= rec.expiresAt) {
+      res.status(404).json({ error: 'Vault session not found or expired.' });
+      return;
+    }
+    if (chunkIndex < 0 || chunkIndex >= rec.totalChunks) {
+      res.status(400).json({ error: 'Chunk index out of bounds.' });
+      return;
+    }
+
+    const chunkBuf = req.body;
+    if (!Buffer.isBuffer(chunkBuf) || chunkBuf.length === 0) {
+      res.status(400).json({ error: 'Empty or non-binary chunk payload.' });
+      return;
+    }
+
+    const expectedHash = req.header('x-chunk-hash');
+    if (expectedHash) {
+      const actualHash = crypto.createHash('sha256').update(chunkBuf).digest('hex');
+      if (actualHash !== expectedHash) {
+        res.status(422).json({ error: 'Chunk integrity hash mismatch.' });
+        return;
+      }
+    }
+
+    const chunkPath = resolveVaultChunkPath(id, chunkIndex);
+    if (!chunkPath) {
+      res.status(400).json({ error: 'Invalid chunk storage path.' });
+      return;
+    }
+
+    await fs.promises.writeFile(chunkPath, chunkBuf);
+    rec.uploadedChunks.add(chunkIndex);
+    if (rec.uploadedChunks.size === rec.totalChunks) {
+      rec.completed = true;
+    }
+
+    res.json({
+      chunkIndex,
+      receivedBytes: chunkBuf.length,
+      uploadedChunks: rec.uploadedChunks.size,
+      totalChunks: rec.totalChunks,
+      completed: rec.completed,
+    });
+  });
+
+  app.get('/api/vault/sessions/:id/chunks/:index', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    const chunkIndex = Number(req.params.index);
+    if (!isValidSessionId(id) || !Number.isInteger(chunkIndex)) {
+      res.status(400).json({ error: 'Invalid session or chunk index.' });
+      return;
+    }
+
+    const rec = vaultSessions.get(id);
+    if (!rec || Date.now() >= rec.expiresAt) {
+      res.status(404).json({ error: 'Vault session not found or expired.' });
+      return;
+    }
+    const chunkPath = resolveVaultChunkPath(id, chunkIndex);
+    if (!chunkPath || !fs.existsSync(chunkPath)) {
+      res.status(404).json({ error: 'Chunk not available.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/octet-stream');
+    fs.createReadStream(chunkPath).pipe(res);
+  });
+
+  app.post('/api/vault/sessions/:id/downloaded', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!isValidSessionId(id)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const rec = vaultSessions.get(id);
+    if (!rec) {
+      res.status(404).json({ error: 'Vault session not found.' });
+      return;
+    }
+    rec.downloadCount += 1;
+    if (rec.burnAfterDownload) {
+      await purgeVaultSession(id);
+      res.json({ purged: true, downloadCount: rec.downloadCount });
+      return;
+    }
+    res.json({ purged: false, downloadCount: rec.downloadCount });
+  });
+
+  app.get('/api/vault/sessions/:id/download', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!isValidSessionId(id)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const rec = vaultSessions.get(id);
+    if (!rec || Date.now() >= rec.expiresAt) {
+      res.status(404).json({ error: 'Vault session not found or expired.' });
+      return;
+    }
+    if (!rec.completed) {
+      res.status(409).json({ error: 'Upload not yet finalized.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', rec.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${rec.fileName}"`);
+
+    try {
+      for (let i = 0; i < rec.totalChunks; i++) {
+        const chunkPath = resolveVaultChunkPath(id, i);
+        if (!chunkPath || !fs.existsSync(chunkPath)) {
+          res.destroy(new Error('Missing chunk during assembly'));
+          return;
+        }
+        const buf = await fs.promises.readFile(chunkPath);
+        if (!res.write(buf)) {
+          await new Promise<void>((resolve) => res.once('drain', resolve));
+        }
+      }
+      res.end();
+      rec.downloadCount += 1;
+      if (rec.burnAfterDownload) {
+        await purgeVaultSession(id);
+      }
+    } catch {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to stream vault file.' });
+      }
+    }
+  });
+
+  app.delete('/api/vault/sessions/:id', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!isValidSessionId(id)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const deleted = await purgeVaultSession(id);
+    res.json({ deleted, id });
+  });
+
+  // --- HTTP + WebSocket Server ---
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws/signaling' });
+
+  wss.on('connection', (ws: WebSocket) => {
+    socketMeta.set(ws, {});
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString());
+        if (!msg || typeof msg.type !== 'string') return;
+
+        if (msg.type === 'join') {
+          const { sessionId, role, clientId } = msg;
+          if (!isValidSessionId(sessionId) || (role !== 'sender' && role !== 'receiver')) {
+            sendWs(ws, { type: 'error', message: 'Invalid signaling room or role.' });
+            return;
+          }
+          const cid = typeof clientId === 'string' && clientId.length <= 64 ? clientId : crypto.randomUUID();
+          let room = signalingRooms.get(sessionId);
+          if (!room) {
+            room = { id: sessionId, sender: null, receivers: new Map(), createdAt: Date.now() };
+            signalingRooms.set(sessionId, room);
+          }
+
+          socketMeta.set(ws, { sessionId, role, clientId: cid });
+
+          if (role === 'sender') {
+            room.sender = ws;
+            sendWs(ws, {
+              type: 'joined',
+              sessionId,
+              role: 'sender',
+              clientId: cid,
+              receiverCount: room.receivers.size,
+            });
+            // Notify existing receivers that sender is online
+            for (const [rxId, rxWs] of room.receivers.entries()) {
+              sendWs(rxWs, { type: 'sender-online', sessionId });
+              sendWs(ws, { type: 'receiver-joined', sessionId, clientId: rxId });
+            }
+          } else {
+            room.receivers.set(cid, ws);
+            sendWs(ws, {
+              type: 'joined',
+              sessionId,
+              role: 'receiver',
+              clientId: cid,
+              senderOnline: Boolean(room.sender && room.sender.readyState === WebSocket.OPEN),
+            });
+            if (room.sender) {
+              sendWs(room.sender, { type: 'receiver-joined', sessionId, clientId: cid });
+            }
+          }
+          return;
+        }
+
+        const meta = socketMeta.get(ws);
+        if (!meta?.sessionId) return;
+        const room = signalingRooms.get(meta.sessionId);
+        if (!room) return;
+
+        // Forward WebRTC signaling payloads strictly within the room
+        if (
+          msg.type === 'offer' ||
+          msg.type === 'answer' ||
+          msg.type === 'ice-candidate' ||
+          msg.type === 'transfer-control'
+        ) {
+          const envelope = {
+            ...msg,
+            fromClientId: meta.clientId,
+            fromRole: meta.role,
+          };
+
+          if (meta.role === 'sender') {
+            if (typeof msg.targetClientId === 'string') {
+              sendWs(room.receivers.get(msg.targetClientId), envelope);
+            } else {
+              for (const rxWs of room.receivers.values()) {
+                sendWs(rxWs, envelope);
+              }
+            }
+          } else {
+            sendWs(room.sender, envelope);
+          }
+        }
+      } catch {
+        sendWs(ws, { type: 'error', message: 'Malformed signaling payload.' });
+      }
+    });
+
+    ws.on('close', () => {
+      const meta = socketMeta.get(ws);
+      if (!meta?.sessionId) return;
+      const room = signalingRooms.get(meta.sessionId);
+      if (!room) return;
+
+      if (meta.role === 'sender' && room.sender === ws) {
+        room.sender = null;
+        for (const rxWs of room.receivers.values()) {
+          sendWs(rxWs, { type: 'sender-offline', sessionId: meta.sessionId });
+        }
+      } else if (meta.role === 'receiver' && meta.clientId) {
+        room.receivers.delete(meta.clientId);
+        if (room.sender) {
+          sendWs(room.sender, { type: 'receiver-left', sessionId: meta.sessionId, clientId: meta.clientId });
+        }
+      }
+
+      if (!room.sender && room.receivers.size === 0) {
+        signalingRooms.delete(meta.sessionId);
+      }
+    });
+  });
+
+  // --- Vite Dev Middleware / Production Static ---
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: process.env.DISABLE_HMR !== 'true' },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.use((_req: Request, res: Response) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Aetheris Transfer server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();

@@ -1,0 +1,1281 @@
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  ExternalLink,
+  File as FileIcon,
+  FolderUp,
+  Lock,
+  Pause,
+  Play,
+  QrCode,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import QRCode from 'qrcode';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  FileManifest,
+  LaneMetrics,
+  TransferMode,
+  TransferStatus,
+  VaultSessionSummary,
+} from '../types/transfer';
+import {
+  arrayBufferToBase64Url,
+  computeFileFingerprint,
+  generateEncryptionKey,
+} from '../utils/crypto';
+import { formatBytes, formatCountdown, formatDuration } from '../utils/format';
+import { clearSessionStorage } from '../utils/idb';
+import { downloadFileFromVault, uploadFileToVault } from '../utils/vaultClient';
+import { P2PReceiverEngine, P2PSenderEngine } from '../utils/webrtcEngine';
+
+const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB
+
+type ConsoleTab = 'send' | 'receive' | 'vault';
+
+function generateSessionId(): string {
+  const arr = new Uint8Array(4);
+  crypto.getRandomValues(arr);
+  const hex = Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `aeth-${hex}`;
+}
+
+function parseReceiveInput(raw: string): { sessionId: string; key: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { sessionId: '', key: null };
+  try {
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      const url = new URL(trimmed);
+      const sessionId = url.searchParams.get('receive') || '';
+      const hash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
+      const hashParams = new URLSearchParams(hash);
+      return { sessionId, key: hashParams.get('key') };
+    }
+  } catch {
+    // Fallback to raw ID parsing
+  }
+  const [idPart, hashPart] = trimmed.split('#');
+  const cleanId = idPart.replace(/^.*receive=/, '').trim();
+  let key: string | null = null;
+  if (hashPart) {
+    const hp = new URLSearchParams(hashPart);
+    key = hp.get('key');
+  }
+  return { sessionId: cleanId, key };
+}
+
+interface TransferConsoleProps {
+  requestedTab?: ConsoleTab;
+  onTabChange?: (tab: ConsoleTab) => void;
+}
+
+export function TransferConsole({ requestedTab, onTabChange }: TransferConsoleProps) {
+  const [activeTab, setActiveTab] = useState<ConsoleTab>('send');
+
+  // --- Send State ---
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [mode, setMode] = useState<TransferMode>('p2p');
+  const [parallelLanes, setParallelLanes] = useState<number>(4);
+  const [chunkSize, setChunkSize] = useState<number>(524288);
+  const [e2eeEnabled, setE2eeEnabled] = useState<boolean>(true);
+  const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
+  const [burnAfterDownload, setBurnAfterDownload] = useState<boolean>(false);
+
+  const [sendStatus, setSendStatus] = useState<TransferStatus>('idle');
+  const [sendDetail, setSendDetail] = useState<string>('');
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [sendManifest, setSendManifest] = useState<FileManifest | null>(null);
+  const [shareUrl, setShareUrl] = useState<string>('');
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const [sendProgress, setSendProgress] = useState({
+    completedChunks: 0,
+    totalChunks: 0,
+    bytesTransferred: 0,
+    totalBytes: 0,
+    throughputMbps: 0,
+    etaSeconds: 0,
+    lanes: [] as LaneMetrics[],
+    verifiedChunks: 0,
+    retriedChunks: 0,
+  });
+
+  const senderEngineRef = useRef<P2PSenderEngine | null>(null);
+  const vaultUploadAbortRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // --- Receive State ---
+  const [receiveInput, setReceiveInput] = useState<string>('');
+  const [receiveKey, setReceiveKey] = useState<string | null>(null);
+  const [receiveMode, setReceiveMode] = useState<TransferMode>('p2p');
+  const [receiveStatus, setReceiveStatus] = useState<TransferStatus>('idle');
+  const [receiveDetail, setReceiveDetail] = useState<string>('');
+  const [receiveError, setReceiveError] = useState<string | null>(null);
+  const [receiveManifest, setReceiveManifest] = useState<FileManifest | null>(null);
+  const [receivedBlobUrl, setReceivedBlobUrl] = useState<string | null>(null);
+  const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null);
+  const [previewChunkCount, setPreviewChunkCount] = useState<number>(0);
+
+  const [receiveProgress, setReceiveProgress] = useState({
+    completedChunks: 0,
+    totalChunks: 0,
+    bytesTransferred: 0,
+    totalBytes: 0,
+    throughputMbps: 0,
+    etaSeconds: 0,
+    lanes: [] as LaneMetrics[],
+    verifiedChunks: 0,
+    retriedChunks: 0,
+  });
+
+  const receiverEngineRef = useRef<P2PReceiverEngine | null>(null);
+  const vaultDownloadAbortRef = useRef<AbortController | null>(null);
+
+  // --- Vault Listing State ---
+  const [vaultSessions, setVaultSessions] = useState<VaultSessionSummary[]>([]);
+  const [vaultLoading, setVaultLoading] = useState<boolean>(false);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (requestedTab) {
+      setActiveTab(requestedTab);
+    }
+  }, [requestedTab]);
+
+  const switchTab = (tab: ConsoleTab) => {
+    setActiveTab(tab);
+    onTabChange?.(tab);
+  };
+
+  // Detect ?receive=... on initial page load
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const rxId = params.get('receive');
+    if (rxId) {
+      const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
+      const hashParams = new URLSearchParams(hash);
+      const key = hashParams.get('key');
+      setReceiveInput(rxId);
+      setReceiveKey(key);
+      setActiveTab('receive');
+
+      // Check if session exists in Vault first; otherwise start P2P receiver automatically
+      fetch(`/api/vault/sessions/${encodeURIComponent(rxId)}`)
+        .then((res) => {
+          if (res.ok) {
+            setReceiveMode('vault');
+          } else {
+            setReceiveMode('p2p');
+          }
+        })
+        .catch(() => {
+          setReceiveMode('p2p');
+        });
+    }
+  }, []);
+
+  const fetchVaultSessions = useCallback(async () => {
+    setVaultLoading(true);
+    try {
+      const res = await fetch('/api/vault/sessions');
+      if (res.ok) {
+        const data = await res.json();
+        setVaultSessions(Array.isArray(data.sessions) ? data.sessions : []);
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setVaultLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'vault') return;
+    void fetchVaultSessions();
+    const timer = setInterval(() => setNowTick(Date.now()), 1000);
+    const poller = setInterval(() => void fetchVaultSessions(), 10000);
+    return () => {
+      clearInterval(timer);
+      clearInterval(poller);
+    };
+  }, [activeTab, fetchVaultSessions]);
+
+  // Cleanup engines on unmount
+  useEffect(() => {
+    return () => {
+      senderEngineRef.current?.destroy();
+      receiverEngineRef.current?.destroy();
+      vaultUploadAbortRef.current?.abort();
+      vaultDownloadAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleSelectFile = (file: File | null) => {
+    if (!file) return;
+    if (file.size > MAX_FILE_BYTES) {
+      setSendError('File exceeds the 50 GB single-file specification limit.');
+      return;
+    }
+    if (file.size === 0) {
+      setSendError('Empty 0-byte files cannot be chunked.');
+      return;
+    }
+    setSendError(null);
+    setSelectedFile(file);
+  };
+
+  const resetSender = () => {
+    senderEngineRef.current?.destroy();
+    senderEngineRef.current = null;
+    vaultUploadAbortRef.current?.abort();
+    vaultUploadAbortRef.current = null;
+    setSendStatus('idle');
+    setSendDetail('');
+    setSendError(null);
+    setSendManifest(null);
+    setShareUrl('');
+    setQrDataUrl('');
+    setSendProgress({
+      completedChunks: 0,
+      totalChunks: 0,
+      bytesTransferred: 0,
+      totalBytes: 0,
+      throughputMbps: 0,
+      etaSeconds: 0,
+      lanes: [],
+      verifiedChunks: 0,
+      retriedChunks: 0,
+    });
+  };
+
+  const startSending = async () => {
+    if (!selectedFile) return;
+    resetSender();
+    setSendStatus('preparing');
+    setSendDetail('Computing file fingerprint and preparing segments');
+
+    try {
+      const sessionId = generateSessionId();
+      const { digest } = await computeFileFingerprint(selectedFile);
+      const totalChunks = Math.max(1, Math.ceil(selectedFile.size / chunkSize));
+
+      let encKey: CryptoKey | null = null;
+      let exportedKey: string | null = null;
+      let ivPrefix: Uint8Array | null = null;
+      let ivBase: string | undefined;
+
+      if (e2eeEnabled) {
+        const generated = await generateEncryptionKey();
+        encKey = generated.key;
+        exportedKey = generated.exported;
+        ivPrefix = crypto.getRandomValues(new Uint8Array(8));
+        ivBase = arrayBufferToBase64Url(ivPrefix);
+      }
+
+      const manifest: FileManifest = {
+        sessionId,
+        fileName: selectedFile.name,
+        fileSize: selectedFile.size,
+        mimeType: selectedFile.type || 'application/octet-stream',
+        chunkSize,
+        totalChunks,
+        fileHash: digest,
+        encrypted: e2eeEnabled,
+        ivBase,
+        parallelLanes,
+        createdAt: Date.now(),
+      };
+
+      setSendManifest(manifest);
+      const link = `${window.location.origin}/?receive=${sessionId}${exportedKey ? `#key=${exportedKey}` : ''}`;
+      setShareUrl(link);
+
+      const qr = await QRCode.toDataURL(link, {
+        margin: 1,
+        width: 220,
+        color: { dark: '#0F172A', light: '#FFFFFF' },
+      });
+      setQrDataUrl(qr);
+
+      setSendProgress({
+        completedChunks: 0,
+        totalChunks,
+        bytesTransferred: 0,
+        totalBytes: selectedFile.size,
+        throughputMbps: 0,
+        etaSeconds: 0,
+        lanes: Array.from({ length: parallelLanes }, (_, i) => ({
+          laneId: i,
+          bytesTransferred: 0,
+          activeChunk: null,
+          throughputMbps: 0,
+        })),
+        verifiedChunks: 0,
+        retriedChunks: 0,
+      });
+
+      if (mode === 'p2p') {
+        const engine = new P2PSenderEngine(selectedFile, manifest, encKey, ivPrefix, {
+          onStatus: (status, detail) => {
+            setSendStatus(status);
+            if (detail) setSendDetail(detail);
+          },
+          onProgress: (info) => setSendProgress(info),
+          onError: (msg) => {
+            setSendError(msg);
+            setSendStatus('error');
+          },
+        });
+        senderEngineRef.current = engine;
+        engine.start();
+      } else {
+        const controller = new AbortController();
+        vaultUploadAbortRef.current = controller;
+        setSendStatus('transferring');
+        setSendDetail(`Uploading ${parallelLanes} encrypted lanes to ephemeral vault`);
+
+        await uploadFileToVault({
+          sessionId,
+          file: selectedFile,
+          chunkSize,
+          parallelLanes,
+          fileHash: digest,
+          encrypted: e2eeEnabled,
+          encryptionKey: encKey,
+          ivPrefix,
+          ivBase,
+          ttlSeconds,
+          burnAfterDownload,
+          signal: controller.signal,
+          onProgress: (info) => {
+            setSendProgress({
+              ...info,
+              verifiedChunks: info.completedChunks,
+              retriedChunks: 0,
+            });
+          },
+        });
+
+        setSendStatus('completed');
+        setSendDetail('Stored in temporary vault — link ready for offline recipient');
+        void fetchVaultSessions();
+      }
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      setSendError(err instanceof Error ? err.message : 'Failed to start transfer.');
+      setSendStatus('error');
+    }
+  };
+
+  const resetReceiver = () => {
+    receiverEngineRef.current?.destroy();
+    receiverEngineRef.current = null;
+    vaultDownloadAbortRef.current?.abort();
+    vaultDownloadAbortRef.current = null;
+    if (receivedBlobUrl) URL.revokeObjectURL(receivedBlobUrl);
+    if (previewMediaUrl) URL.revokeObjectURL(previewMediaUrl);
+    setReceivedBlobUrl(null);
+    setPreviewMediaUrl(null);
+    setPreviewChunkCount(0);
+    setReceiveStatus('idle');
+    setReceiveDetail('');
+    setReceiveError(null);
+    setReceiveManifest(null);
+    setReceiveProgress({
+      completedChunks: 0,
+      totalChunks: 0,
+      bytesTransferred: 0,
+      totalBytes: 0,
+      throughputMbps: 0,
+      etaSeconds: 0,
+      lanes: [],
+      verifiedChunks: 0,
+      retriedChunks: 0,
+    });
+  };
+
+  const startReceiving = async (overrideMode?: TransferMode) => {
+    const parsed = parseReceiveInput(receiveInput);
+    const sid = parsed.sessionId;
+    const key = parsed.key || receiveKey;
+
+    if (!sid || !/^[a-zA-Z0-9_-]{6,48}$/.test(sid)) {
+      setReceiveError('Enter a valid Aetheris transfer ID or share link.');
+      return;
+    }
+
+    resetReceiver();
+    if (key) setReceiveKey(key);
+    const targetMode = overrideMode || receiveMode;
+    setReceiveMode(targetMode);
+
+    if (targetMode === 'p2p') {
+      const engine = new P2PReceiverEngine(sid, key, {
+        onStatus: (status, detail) => {
+          setReceiveStatus(status);
+          if (detail) setReceiveDetail(detail);
+        },
+        onManifest: (manifest) => setReceiveManifest(manifest),
+        onProgress: (info) => setReceiveProgress(info),
+        onComplete: ({ blob }) => {
+          if (blob) {
+            const url = URL.createObjectURL(blob);
+            setReceivedBlobUrl(url);
+            if (
+              blob.type.startsWith('video/') ||
+              blob.type.startsWith('audio/') ||
+              blob.type.startsWith('image/')
+            ) {
+              setPreviewMediaUrl(url);
+            }
+          }
+        },
+        onError: (msg) => {
+          setReceiveError(msg);
+          setReceiveStatus('error');
+        },
+      });
+      receiverEngineRef.current = engine;
+      await engine.start();
+    } else {
+      const controller = new AbortController();
+      vaultDownloadAbortRef.current = controller;
+      setReceiveStatus('connecting');
+      setReceiveDetail('Fetching ephemeral vault manifest');
+
+      try {
+        const result = await downloadFileFromVault({
+          sessionId: sid,
+          keyBase64Url: key,
+          parallelLanes: 4,
+          signal: controller.signal,
+          onSession: (s) => {
+            setReceiveManifest({
+              sessionId: s.id,
+              fileName: s.fileName,
+              fileSize: s.fileSize,
+              mimeType: s.mimeType,
+              chunkSize: s.chunkSize,
+              totalChunks: s.totalChunks,
+              fileHash: s.fileHash,
+              encrypted: s.encrypted,
+              parallelLanes: 4,
+              createdAt: s.createdAt,
+            });
+            setReceiveStatus('transferring');
+            setReceiveDetail('Downloading and decrypting chunks in parallel');
+          },
+          onProgress: (info) =>
+            setReceiveProgress({
+              ...info,
+              verifiedChunks: info.completedChunks,
+              retriedChunks: 0,
+            }),
+        });
+
+        const url = URL.createObjectURL(result.blob);
+        setReceivedBlobUrl(url);
+        if (result.previewUrl) setPreviewMediaUrl(result.previewUrl);
+        setReceiveStatus('completed');
+        setReceiveDetail('File decrypted, verified, and assembled locally');
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
+        setReceiveError(err instanceof Error ? err.message : 'Vault download failed.');
+        setReceiveStatus('error');
+      }
+    }
+  };
+
+  const handleLoadProgressivePreview = async () => {
+    if (!receiverEngineRef.current) return;
+    const res = await receiverEngineRef.current.getProgressivePreviewUrl();
+    if (res) {
+      if (previewMediaUrl) URL.revokeObjectURL(previewMediaUrl);
+      setPreviewMediaUrl(res.url);
+      setPreviewChunkCount(res.contiguousChunks);
+    }
+  };
+
+  const copyShareUrl = async () => {
+    if (!shareUrl) return;
+    await navigator.clipboard.writeText(shareUrl);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 1800);
+  };
+
+  const deleteVaultSession = async (id: string) => {
+    await fetch(`/api/vault/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await clearSessionStorage(id).catch(() => {});
+    await fetchVaultSessions();
+  };
+
+  const sendPct = useMemo(() => {
+    if (sendProgress.totalBytes <= 0) return 0;
+    return Math.min(100, Math.round((sendProgress.bytesTransferred / sendProgress.totalBytes) * 100));
+  }, [sendProgress]);
+
+  const receivePct = useMemo(() => {
+    if (receiveProgress.totalBytes <= 0) return 0;
+    return Math.min(100, Math.round((receiveProgress.bytesTransferred / receiveProgress.totalBytes) * 100));
+  }, [receiveProgress]);
+
+  const isPreviewableMedia = Boolean(
+    receiveManifest &&
+      (receiveManifest.mimeType.startsWith('video/') ||
+        receiveManifest.mimeType.startsWith('audio/') ||
+        receiveManifest.mimeType.startsWith('image/'))
+  );
+
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white shadow-xs">
+      {/* Workspace Segmented Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-6 py-4">
+        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+          <button
+            type="button"
+            onClick={() => switchTab('send')}
+            className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'send'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Send Files
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab('receive')}
+            className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'receive'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Receive File
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab('vault')}
+            className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'vault'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Active Vault
+          </button>
+        </div>
+
+        <div className="flex items-center gap-3 text-xs text-slate-500">
+          <span>Max 50 GB per file</span>
+          <span aria-hidden="true">·</span>
+          <span>Lossless SHA-256 chunks</span>
+          <span aria-hidden="true">·</span>
+          <span>WebRTC P2P + Ephemeral Vault</span>
+        </div>
+      </div>
+
+      {/* TAB 1: SEND FILES */}
+      {activeTab === 'send' && (
+        <div className="grid grid-cols-1 divide-y divide-slate-200 lg:grid-cols-12 lg:divide-x lg:divide-y-0">
+          {/* Left Column: File Drop & Transfer Options */}
+          <div className="p-6 sm:p-8 lg:col-span-7">
+            {/* Dropzone */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragActive(true);
+              }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragActive(false);
+                const f = e.dataTransfer.files?.[0] || null;
+                handleSelectFile(f);
+              }}
+              onClick={() => fileInputRef.current?.click()}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click();
+              }}
+              className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-6 py-10 text-center transition-colors ${
+                dragActive
+                  ? 'border-blue-600 bg-blue-50/50'
+                  : 'border-slate-300 bg-[#F8FAFC] hover:border-slate-400'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                className="hidden"
+                onChange={(e) => handleSelectFile(e.target.files?.[0] || null)}
+              />
+              {selectedFile ? (
+                <div className="flex flex-col items-center">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-slate-900 text-white">
+                    <FileIcon className="h-5 w-5" />
+                  </div>
+                  <p className="mt-3 max-w-md truncate text-sm font-semibold text-slate-900">
+                    {selectedFile.name}
+                  </p>
+                  <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums">
+                    {formatBytes(selectedFile.size)} · {selectedFile.type || 'application/octet-stream'}
+                  </p>
+                  <span className="mt-3 text-xs font-medium text-blue-700 hover:underline">
+                    Choose a different file
+                  </span>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700">
+                    <FolderUp className="h-5 w-5" />
+                  </div>
+                  <p className="mt-3 text-sm font-semibold text-slate-900">
+                    Drop any video, audio master, ZIP archive, or document here
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Streams directly from disk in slices up to 50 GB without loading into memory
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Transfer Configuration */}
+            <div className="mt-6 space-y-5">
+              {/* Transport Strategy */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-medium text-slate-900">Delivery route</p>
+                  <p className="text-xs text-slate-500">
+                    Direct device-to-device first, or temporary storage when recipient is offline
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
+                    onClick={() => setMode('p2p')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                      mode === 'p2p' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Direct P2P (WebRTC)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
+                    onClick={() => setMode('vault')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                      mode === 'vault' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Temporary Vault
+                  </button>
+                </div>
+              </div>
+
+              {/* Parallelism & Chunk Size */}
+              <div className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-5 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="send-lanes" className="block text-xs font-medium text-slate-700">
+                    Parallel transfer lanes
+                  </label>
+                  <select
+                    id="send-lanes"
+                    value={parallelLanes}
+                    disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
+                    onChange={(e) => setParallelLanes(Number(e.target.value))}
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  >
+                    <option value={1}>1 lane (Sequential)</option>
+                    <option value={2}>2 parallel lanes</option>
+                    <option value={4}>4 parallel lanes (Recommended)</option>
+                    <option value={8}>8 parallel lanes (High-bandwidth)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="send-chunk" className="block text-xs font-medium text-slate-700">
+                    Segment size
+                  </label>
+                  <select
+                    id="send-chunk"
+                    value={chunkSize}
+                    disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
+                    onChange={(e) => setChunkSize(Number(e.target.value))}
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  >
+                    <option value={262144}>256 KB segments</option>
+                    <option value={524288}>512 KB segments</option>
+                    <option value={1048576}>1 MB segments</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Security & Retention */}
+              <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-5">
+                <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={e2eeEnabled}
+                    disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
+                    onChange={(e) => setE2eeEnabled(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 accent-blue-700"
+                  />
+                  <span>End-to-end encrypt chunks (AES-GCM-256, key stays in URL fragment)</span>
+                </label>
+              </div>
+
+              {mode === 'vault' && (
+                <div className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-5 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="vault-ttl" className="block text-xs font-medium text-slate-700">
+                      Automatic deletion window
+                    </label>
+                    <select
+                      id="vault-ttl"
+                      value={ttlSeconds}
+                      disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
+                      onChange={(e) => setTtlSeconds(Number(e.target.value))}
+                      className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    >
+                      <option value={900}>Delete after 15 minutes</option>
+                      <option value={3600}>Delete after 1 hour</option>
+                      <option value={21600}>Delete after 6 hours</option>
+                      <option value={86400}>Delete after 24 hours</option>
+                    </select>
+                  </div>
+                  <div className="flex items-end pb-2">
+                    <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={burnAfterDownload}
+                        disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
+                        onChange={(e) => setBurnAfterDownload(e.target.checked)}
+                        className="h-4 w-4 rounded border-slate-300 accent-blue-700"
+                      />
+                      <span>Purge immediately after 1st download</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {sendError && (
+                <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{sendError}</span>
+                </div>
+              )}
+
+              {/* Primary Action Controls */}
+              <div className="flex flex-wrap items-center gap-3 pt-2">
+                {(sendStatus === 'idle' || sendStatus === 'error') && (
+                  <button
+                    type="button"
+                    disabled={!selectedFile}
+                    onClick={() => void startSending()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Upload className="h-4 w-4" />
+                    <span>
+                      {mode === 'p2p' ? 'Create Direct Transfer Link' : 'Upload to Temporary Vault'}
+                    </span>
+                  </button>
+                )}
+
+                {sendStatus === 'transferring' && mode === 'p2p' && (
+                  <button
+                    type="button"
+                    onClick={() => senderEngineRef.current?.pause()}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Pause className="h-4 w-4" />
+                    <span>Pause Transfer</span>
+                  </button>
+                )}
+
+                {sendStatus === 'paused' && mode === 'p2p' && (
+                  <button
+                    type="button"
+                    onClick={() => senderEngineRef.current?.resume()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Play className="h-4 w-4" />
+                    <span>Resume Transfer</span>
+                  </button>
+                )}
+
+                {sendStatus !== 'idle' && (
+                  <button
+                    type="button"
+                    onClick={resetSender}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                    <span>Reset Session</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Right Column: Live Link, QR Code & Parallel Lane Telemetry */}
+          <div className="bg-[#F8FAFC] p-6 sm:p-8 lg:col-span-5">
+            {sendManifest ? (
+              <div className="space-y-6">
+                <div>
+                  <div className="flex items-center justify-between text-xs text-slate-500">
+                    <span className="font-mono">{sendManifest.sessionId}</span>
+                    <span className="inline-flex items-center gap-1 font-medium text-slate-800">
+                      {sendManifest.encrypted && <Lock className="h-3.5 w-3.5 text-blue-700" />}
+                      {sendStatus === 'completed' ? 'Verified' : sendStatus.replace('-', ' ')}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-sm font-medium text-slate-900">
+                    {sendDetail || 'Session active'}
+                  </p>
+                </div>
+
+                {/* QR + Link */}
+                {shareUrl && (
+                  <div className="flex flex-col items-center gap-4 border-t border-slate-200 pt-5 sm:flex-row sm:items-start">
+                    {qrDataUrl && (
+                      <div className="shrink-0 rounded-lg border border-slate-200 bg-white p-2">
+                        <img
+                          src={qrDataUrl}
+                          alt={`QR code for transfer ${sendManifest.sessionId}`}
+                          className="h-28 w-28"
+                          referrerPolicy="no-referrer"
+                        />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 space-y-2.5">
+                      <p className="text-xs font-medium text-slate-700">
+                        Scan QR or open link on receiving device
+                      </p>
+                      <div className="truncate rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-700">
+                        {shareUrl}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void copyShareUrl()}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                          <span>{copiedLink ? 'Copied' : 'Copy Link'}</span>
+                        </button>
+                        <a
+                          href={shareUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>Open Receiver Tab</span>
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Progress Bar & Metrics */}
+                <div className="space-y-3 border-t border-slate-200 pt-5">
+                  <div className="flex items-baseline justify-between">
+                    <span className="font-mono text-2xl font-semibold text-slate-900 tabular-nums">
+                      {sendPct}%
+                    </span>
+                    <span className="font-mono text-xs text-slate-600 tabular-nums">
+                      {formatBytes(sendProgress.bytesTransferred)} / {formatBytes(sendManifest.fileSize)}
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className="h-full bg-blue-700 transition-all duration-150"
+                      style={{ width: `${sendPct}%` }}
+                    />
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 pt-1 font-mono text-xs tabular-nums">
+                    <div>
+                      <span className="block text-slate-500">Speed</span>
+                      <span className="font-medium text-slate-900">
+                        {sendProgress.throughputMbps.toFixed(1)} Mbps
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-slate-500">Segments</span>
+                      <span className="font-medium text-slate-900">
+                        {sendProgress.completedChunks} / {sendProgress.totalChunks}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-slate-500">Remaining</span>
+                      <span className="font-medium text-slate-900">
+                        {sendStatus === 'completed' ? '0 sec' : formatDuration(sendProgress.etaSeconds)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Parallel Lanes Breakdown */}
+                {sendProgress.lanes.length > 0 && (
+                  <div className="space-y-2 border-t border-slate-200 pt-5">
+                    <p className="text-xs font-medium text-slate-700">
+                      Parallel lane throughput
+                    </p>
+                    <div className="space-y-1.5">
+                      {sendProgress.lanes.map((lane) => (
+                        <div key={lane.laneId} className="flex items-center justify-between font-mono text-xs tabular-nums">
+                          <span className="text-slate-500">Lane {lane.laneId + 1}</span>
+                          <span className="text-slate-700">
+                            {formatBytes(lane.bytesTransferred)} · {lane.throughputMbps.toFixed(1)} Mbps
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="border-t border-slate-200 pt-4 font-mono text-[11px] text-slate-500">
+                  Fingerprint: {sendManifest.fileHash.slice(0, 24)}…
+                </div>
+              </div>
+            ) : (
+              <div className="flex h-full flex-col justify-center py-8 text-left">
+                <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700">
+                  <QrCode className="h-5 w-5" />
+                </div>
+                <h3 className="mt-4 text-base font-semibold text-slate-900">
+                  Instant link &amp; QR pairing
+                </h3>
+                <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                  Select a file to generate a peer-to-peer WebRTC tunnel or an auto-expiring vault drop. Share the link or scan the QR code from Windows, Mac, iOS, or Android.
+                </p>
+                <ul className="mt-5 space-y-2 border-t border-slate-200 pt-4 text-xs text-slate-600">
+                  <li>Direct WebRTC routes bytes directly between browsers over STUN</li>
+                  <li>AES-GCM-256 keys stay exclusively in the URL hash fragment</li>
+                  <li>IndexedDB tracks verified chunks so dropped links resume mid-file</li>
+                </ul>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: RECEIVE FILE */}
+      {activeTab === 'receive' && (
+        <div className="grid grid-cols-1 divide-y divide-slate-200 lg:grid-cols-12 lg:divide-x lg:divide-y-0">
+          <div className="p-6 sm:p-8 lg:col-span-7">
+            <h3 className="text-lg font-semibold text-slate-900">
+              Connect to incoming transfer
+            </h3>
+            <p className="mt-1 text-sm text-slate-600">
+              Paste a transfer link or session identifier from the sending device.
+            </p>
+
+            <div className="mt-5 space-y-4">
+              <div>
+                <label htmlFor="rx-session" className="block text-xs font-medium text-slate-700">
+                  Transfer link or session ID
+                </label>
+                <input
+                  id="rx-session"
+                  type="text"
+                  value={receiveInput}
+                  onChange={(e) => setReceiveInput(e.target.value)}
+                  placeholder="https://…/?receive=aeth-4a91c2#key=… or aeth-4a91c2"
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => void startReceiving('p2p')}
+                  className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Connect Direct WebRTC</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void startReceiving('vault')}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  <span>Fetch from Temporary Vault</span>
+                </button>
+                {receiveStatus !== 'idle' && (
+                  <button
+                    type="button"
+                    onClick={resetReceiver}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <span>Clear</span>
+                  </button>
+                )}
+              </div>
+
+              {receiveError && (
+                <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{receiveError}</span>
+                </div>
+              )}
+
+              {/* Progressive Playback / Preview */}
+              {isPreviewableMedia && (receiveProgress.completedChunks > 0 || previewMediaUrl) && (
+                <div className="space-y-3 border-t border-slate-200 pt-5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm font-medium text-slate-900">Progressive media preview</p>
+                      <p className="text-xs text-slate-500">
+                        Inspect received contiguous segments before or upon completion
+                      </p>
+                    </div>
+                    {receiveMode === 'p2p' && receiveStatus !== 'completed' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleLoadProgressivePreview()}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Refresh Buffer ({receiveProgress.completedChunks} chunks)
+                      </button>
+                    )}
+                  </div>
+
+                  {previewMediaUrl && receiveManifest?.mimeType.startsWith('video/') && (
+                    <video
+                      src={previewMediaUrl}
+                      controls
+                      className="max-h-72 w-full rounded-lg border border-slate-200 bg-black"
+                    />
+                  )}
+                  {previewMediaUrl && receiveManifest?.mimeType.startsWith('audio/') && (
+                    <audio src={previewMediaUrl} controls className="w-full" />
+                  )}
+                  {previewMediaUrl && receiveManifest?.mimeType.startsWith('image/') && (
+                    <img
+                      src={previewMediaUrl}
+                      alt={receiveManifest.fileName}
+                      className="max-h-72 rounded-lg border border-slate-200 object-contain"
+                      referrerPolicy="no-referrer"
+                    />
+                  )}
+                  {previewChunkCount > 0 && (
+                    <p className="font-mono text-xs text-slate-500 tabular-nums">
+                      Buffered {previewChunkCount} contiguous leading chunks
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="bg-[#F8FAFC] p-6 sm:p-8 lg:col-span-5">
+            {receiveManifest ? (
+              <div className="space-y-6">
+                <div>
+                  <div className="flex items-center justify-between text-xs text-slate-500">
+                    <span className="font-mono">{receiveManifest.sessionId}</span>
+                    <span className="font-medium text-slate-800">{receiveStatus}</span>
+                  </div>
+                  <p className="mt-1.5 truncate text-base font-semibold text-slate-900">
+                    {receiveManifest.fileName}
+                  </p>
+                  <p className="mt-0.5 font-mono text-xs text-slate-500 tabular-nums">
+                    {formatBytes(receiveManifest.fileSize)} · {receiveManifest.mimeType}
+                  </p>
+                  <p className="mt-2 text-xs text-slate-600">{receiveDetail}</p>
+                </div>
+
+                <div className="space-y-3 border-t border-slate-200 pt-5">
+                  <div className="flex items-baseline justify-between">
+                    <span className="font-mono text-2xl font-semibold text-slate-900 tabular-nums">
+                      {receivePct}%
+                    </span>
+                    <span className="font-mono text-xs text-slate-600 tabular-nums">
+                      {formatBytes(receiveProgress.bytesTransferred)} / {formatBytes(receiveManifest.fileSize)}
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className="h-full bg-blue-700 transition-all duration-150"
+                      style={{ width: `${receivePct}%` }}
+                    />
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 pt-1 font-mono text-xs tabular-nums">
+                    <div>
+                      <span className="block text-slate-500">Rate</span>
+                      <span className="font-medium text-slate-900">
+                        {receiveProgress.throughputMbps.toFixed(1)} Mbps
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-slate-500">Verified</span>
+                      <span className="font-medium text-slate-900">
+                        {receiveProgress.verifiedChunks} / {receiveManifest.totalChunks}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-slate-500">Retried</span>
+                      <span className="font-medium text-slate-900">
+                        {receiveProgress.retriedChunks}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {receivedBlobUrl && (
+                  <div className="border-t border-slate-200 pt-5">
+                    <div className="mb-3 flex items-center gap-2 text-xs font-medium text-emerald-700">
+                      <CheckCircle2 className="h-4 w-4" />
+                      <span>All segments verified lossless</span>
+                    </div>
+                    <a
+                      href={receivedBlobUrl}
+                      download={receiveManifest.fileName}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <Download className="h-4 w-4" />
+                      <span>Save Verified File ({formatBytes(receiveManifest.fileSize)})</span>
+                    </a>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="flex h-full flex-col justify-center py-8">
+                <h4 className="text-base font-semibold text-slate-900">
+                  Automatic resume &amp; integrity check
+                </h4>
+                <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                  Every incoming chunk is decrypted locally in browser memory, hashed with SHA-256, and persisted to IndexedDB. If your connection drops, reconnecting resumes strictly from missing segments.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: ACTIVE VAULT */}
+      {activeTab === 'vault' && (
+        <div className="p-6 sm:p-8">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h3 className="text-lg font-semibold text-slate-900">
+                Ephemeral Vault Storage
+              </h3>
+              <p className="mt-0.5 text-sm text-slate-600">
+                Temporary private drops awaiting offline recipients. Expired drops are automatically purged from disk.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchVaultSessions()}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Refresh</span>
+            </button>
+          </div>
+
+          {vaultLoading && vaultSessions.length === 0 ? (
+            <div className="mt-6 space-y-3">
+              <div className="h-11 rounded-lg bg-slate-100" />
+              <div className="h-11 rounded-lg bg-slate-100" />
+            </div>
+          ) : vaultSessions.length === 0 ? (
+            <div className="mt-6 rounded-xl border border-slate-200 bg-[#F8FAFC] px-6 py-10 text-center">
+              <p className="text-sm font-medium text-slate-900">No temporary vault drops active</p>
+              <p className="mt-1 text-xs text-slate-500">
+                Switch to Send Files and choose Temporary Vault when a recipient is offline.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('vault');
+                  switchTab('send');
+                }}
+                className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+              >
+                Create Temporary Drop
+              </button>
+            </div>
+          ) : (
+            <div className="mt-6 overflow-x-auto border-t border-slate-200">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-xs font-medium text-slate-500">
+                    <th className="py-3 pr-4">File</th>
+                    <th className="px-4 py-3 text-right">Size</th>
+                    <th className="px-4 py-3 text-right">Chunks</th>
+                    <th className="px-4 py-3 text-right">Auto-delete in</th>
+                    <th className="px-4 py-3 text-right">Downloads</th>
+                    <th className="py-3 pl-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {vaultSessions.map((s) => (
+                    <tr key={s.id} className="hover:bg-slate-50/70">
+                      <td className="py-3.5 pr-4">
+                        <div className="font-medium text-slate-900">{s.fileName}</div>
+                        <div className="font-mono text-xs text-slate-500">
+                          {s.id} · {s.encrypted ? 'E2EE' : 'Plaintext'}
+                          {s.burnAfterDownload ? ' · Burn on 1st download' : ''}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums">
+                        {formatBytes(s.fileSize)}
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums">
+                        {s.uploadedChunks} / {s.totalChunks}
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums">
+                        {formatCountdown(s.expiresAt, nowTick)}
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums">
+                        {s.downloadCount}
+                      </td>
+                      <td className="py-3.5 pl-4 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReceiveInput(s.id);
+                              setReceiveMode('vault');
+                              switchTab('receive');
+                            }}
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                          >
+                            Receive
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void deleteVaultSession(s.id)}
+                            aria-label={`Delete ${s.fileName}`}
+                            className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-200 hover:text-red-700 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
