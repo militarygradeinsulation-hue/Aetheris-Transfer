@@ -32,12 +32,35 @@ import {
 } from '../utils/crypto';
 import { formatBytes, formatCountdown, formatDuration } from '../utils/format';
 import { clearSessionStorage } from '../utils/idb';
-import { downloadFileFromVault, uploadFileToVault } from '../utils/vaultClient';
-import { P2PReceiverEngine, P2PSenderEngine, type ActiveTransport } from '../utils/webrtcEngine';
+import {
+  downloadFileFromVault,
+  uploadFileToVault,
+  type SaveFileHandleLike,
+} from '../utils/vaultClient';
+import {
+  P2PReceiverEngine,
+  P2PSenderEngine,
+  type ActiveTransport,
+  type SaveFileWritable,
+} from '../utils/webrtcEngine';
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB
 
 type ConsoleTab = 'send' | 'receive' | 'vault';
+type ChunkSetting = number | 'auto';
+
+function resolveChunkSize(setting: ChunkSetting, fileSize: number, mode: TransferMode): number {
+  if (typeof setting === 'number') return setting;
+  if (mode === 'vault') {
+    if (fileSize > 4 * 1024 * 1024 * 1024) return 12 * 1024 * 1024;
+    if (fileSize > 512 * 1024 * 1024) return 8 * 1024 * 1024;
+    if (fileSize > 64 * 1024 * 1024) return 4 * 1024 * 1024;
+    return 1048576;
+  }
+  if (fileSize > 1024 * 1024 * 1024) return 2 * 1024 * 1024;
+  if (fileSize > 64 * 1024 * 1024) return 1048576;
+  return 524288;
+}
 
 function generateSessionId(): string {
   const arr = new Uint8Array(4);
@@ -83,10 +106,15 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [dragActive, setDragActive] = useState(false);
   const [mode, setMode] = useState<TransferMode>('p2p');
   const [parallelLanes, setParallelLanes] = useState<number>(4);
-  const [chunkSize, setChunkSize] = useState<number>(524288);
+  const [chunkSetting, setChunkSetting] = useState<ChunkSetting>('auto');
   const [e2eeEnabled, setE2eeEnabled] = useState<boolean>(true);
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
   const [burnAfterDownload, setBurnAfterDownload] = useState<boolean>(false);
+  const [vaultCapacity, setVaultCapacity] = useState<{
+    freeBytes: number;
+    totalBytes: number;
+    usableBytes: number;
+  } | null>(null);
 
   const [sendStatus, setSendStatus] = useState<TransferStatus>('idle');
   const [sendDetail, setSendDetail] = useState<string>('');
@@ -123,6 +151,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [receiveError, setReceiveError] = useState<string | null>(null);
   const [receiveManifest, setReceiveManifest] = useState<FileManifest | null>(null);
   const [receivedBlobUrl, setReceivedBlobUrl] = useState<string | null>(null);
+  const [savedToDisk, setSavedToDisk] = useState<boolean>(false);
+  const [streamDirectToDisk, setStreamDirectToDisk] = useState<boolean>(false);
   const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null);
   const [previewChunkCount, setPreviewChunkCount] = useState<number>(0);
   const [receiveTransport, setReceiveTransport] = useState<ActiveTransport>('webrtc');
@@ -200,16 +230,39 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     }
   }, []);
 
+  const fetchVaultCapacity = useCallback(async () => {
+    try {
+      const res = await fetch('/api/vault/capacity');
+      if (res.ok) {
+        const cap = await res.json();
+        if (typeof cap.freeBytes === 'number') {
+          setVaultCapacity({
+            freeBytes: cap.freeBytes,
+            totalBytes: Number(cap.totalBytes || 0),
+            usableBytes: Number(cap.usableBytes || 0),
+          });
+        }
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchVaultCapacity();
+  }, [fetchVaultCapacity]);
+
   useEffect(() => {
     if (activeTab !== 'vault') return;
     void fetchVaultSessions();
+    void fetchVaultCapacity();
     const timer = setInterval(() => setNowTick(Date.now()), 1000);
     const poller = setInterval(() => void fetchVaultSessions(), 10000);
     return () => {
       clearInterval(timer);
       clearInterval(poller);
     };
-  }, [activeTab, fetchVaultSessions]);
+  }, [activeTab, fetchVaultSessions, fetchVaultCapacity]);
 
   // Cleanup engines on unmount
   useEffect(() => {
@@ -259,6 +312,19 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     });
   };
 
+  const activeChunkSize = useMemo(
+    () => resolveChunkSize(chunkSetting, selectedFile?.size ?? 0, mode),
+    [chunkSetting, selectedFile, mode]
+  );
+
+  const vaultExceedsCapacity = Boolean(
+    mode === 'vault' &&
+      selectedFile &&
+      vaultCapacity &&
+      vaultCapacity.freeBytes > 0 &&
+      selectedFile.size > vaultCapacity.usableBytes
+  );
+
   const startSending = async () => {
     if (!selectedFile) return;
     resetSender();
@@ -267,8 +333,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
     try {
       const sessionId = generateSessionId();
+      const effectiveChunkSize = resolveChunkSize(chunkSetting, selectedFile.size, mode);
       const { digest } = await computeFileFingerprint(selectedFile);
-      const totalChunks = Math.max(1, Math.ceil(selectedFile.size / chunkSize));
+      const totalChunks = Math.max(1, Math.ceil(selectedFile.size / effectiveChunkSize));
 
       let encKey: CryptoKey | null = null;
       let exportedKey: string | null = null;
@@ -288,7 +355,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         fileName: selectedFile.name,
         fileSize: selectedFile.size,
         mimeType: selectedFile.type || 'application/octet-stream',
-        chunkSize,
+        chunkSize: effectiveChunkSize,
         totalChunks,
         fileHash: digest,
         encrypted: e2eeEnabled,
@@ -359,7 +426,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         await uploadFileToVault({
           sessionId,
           file: selectedFile,
-          chunkSize,
+          chunkSize: effectiveChunkSize,
           parallelLanes,
           fileHash: digest,
           encrypted: e2eeEnabled,
@@ -398,6 +465,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     if (receivedBlobUrl) URL.revokeObjectURL(receivedBlobUrl);
     if (previewMediaUrl) URL.revokeObjectURL(previewMediaUrl);
     setReceivedBlobUrl(null);
+    setSavedToDisk(false);
     setPreviewMediaUrl(null);
     setPreviewChunkCount(0);
     setReceiveStatus('idle');
@@ -417,10 +485,15 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     });
   };
 
+  const supportsFileSystemAccess =
+    typeof window !== 'undefined' &&
+    'showSaveFilePicker' in window;
+
   const startReceiving = async (
     overrideMode?: TransferMode,
     overrideSid?: string,
-    overrideKey?: string | null
+    overrideKey?: string | null,
+    promptForDiskSave = false
   ) => {
     const parsed = parseReceiveInput(overrideSid ?? receiveInput);
     const sid = parsed.sessionId;
@@ -431,41 +504,68 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
       return;
     }
 
+    let pickedHandle: SaveFileHandleLike | null = null;
+    let p2pWritable: SaveFileWritable | null = null;
+
+    const targetMode = overrideMode || receiveMode;
+
+    if (promptForDiskSave && supportsFileSystemAccess) {
+      try {
+        const showPicker = (
+          window as unknown as {
+            showSaveFilePicker: (opts?: { suggestedName?: string }) => Promise<SaveFileHandleLike>;
+          }
+        ).showSaveFilePicker;
+        pickedHandle = await showPicker({ suggestedName: `${sid}.bin` });
+        if (targetMode === 'p2p') {
+          p2pWritable = await pickedHandle.createWritable();
+        }
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
+      }
+    }
+
     resetReceiver();
     if (key) setReceiveKey(key);
-    const targetMode = overrideMode || receiveMode;
     setReceiveMode(targetMode);
 
     if (targetMode === 'p2p') {
       setReceiveTransport('webrtc');
       setReceiveSignaling(null);
-      const engine = new P2PReceiverEngine(sid, key, {
-        onStatus: (status, detail) => {
-          setReceiveStatus(status);
-          if (detail) setReceiveDetail(detail);
-        },
-        onTransportChange: (t) => setReceiveTransport(t),
-        onSignalingChange: (ch) => setReceiveSignaling(ch),
-        onManifest: (manifest) => setReceiveManifest(manifest),
-        onProgress: (info) => setReceiveProgress(info),
-        onComplete: ({ blob }) => {
-          if (blob) {
-            const url = URL.createObjectURL(blob);
-            setReceivedBlobUrl(url);
-            if (
-              blob.type.startsWith('video/') ||
-              blob.type.startsWith('audio/') ||
-              blob.type.startsWith('image/')
-            ) {
-              setPreviewMediaUrl(url);
+      const engine = new P2PReceiverEngine(
+        sid,
+        key,
+        {
+          onStatus: (status, detail) => {
+            setReceiveStatus(status);
+            if (detail) setReceiveDetail(detail);
+          },
+          onTransportChange: (t) => setReceiveTransport(t),
+          onSignalingChange: (ch) => setReceiveSignaling(ch),
+          onManifest: (manifest) => setReceiveManifest(manifest),
+          onProgress: (info) => setReceiveProgress(info),
+          onComplete: ({ blob, savedToDisk: wroteDirect }) => {
+            if (wroteDirect) {
+              setSavedToDisk(true);
+            } else if (blob) {
+              const url = URL.createObjectURL(blob);
+              setReceivedBlobUrl(url);
+              if (
+                blob.type.startsWith('video/') ||
+                blob.type.startsWith('audio/') ||
+                blob.type.startsWith('image/')
+              ) {
+                setPreviewMediaUrl(url);
+              }
             }
-          }
+          },
+          onError: (msg) => {
+            setReceiveError(msg);
+            setReceiveStatus('error');
+          },
         },
-        onError: (msg) => {
-          setReceiveError(msg);
-          setReceiveStatus('error');
-        },
-      });
+        p2pWritable
+      );
       receiverEngineRef.current = engine;
       await engine.start();
     } else {
@@ -478,7 +578,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         const result = await downloadFileFromVault({
           sessionId: sid,
           keyBase64Url: key,
-          parallelLanes: 4,
+          parallelLanes: 6,
+          saveFileHandle: pickedHandle,
           signal: controller.signal,
           onSession: (s) => {
             setReceiveManifest({
@@ -490,11 +591,15 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               totalChunks: s.totalChunks,
               fileHash: s.fileHash,
               encrypted: s.encrypted,
-              parallelLanes: 4,
+              parallelLanes: 6,
               createdAt: s.createdAt,
             });
             setReceiveStatus('transferring');
-            setReceiveDetail('Downloading and decrypting chunks in parallel');
+            setReceiveDetail(
+              pickedHandle
+                ? 'Streaming & decrypting verified segments directly to disk'
+                : 'Downloading and decrypting chunks in parallel'
+            );
           },
           onProgress: (info) =>
             setReceiveProgress({
@@ -504,11 +609,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             }),
         });
 
-        const url = URL.createObjectURL(result.blob);
-        setReceivedBlobUrl(url);
-        if (result.previewUrl) setPreviewMediaUrl(result.previewUrl);
-        setReceiveStatus('completed');
-        setReceiveDetail('File decrypted, verified, and assembled locally');
+        if (result.savedToDisk) {
+          setSavedToDisk(true);
+          setReceiveStatus('completed');
+          setReceiveDetail('Verified file streamed directly to disk');
+        } else if (result.blob) {
+          const url = URL.createObjectURL(result.blob);
+          setReceivedBlobUrl(url);
+          if (result.previewUrl) setPreviewMediaUrl(result.previewUrl);
+          setReceiveStatus('completed');
+          setReceiveDetail('File decrypted, verified, and assembled locally');
+        }
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
         setReceiveError(err instanceof Error ? err.message : 'Vault download failed.');
@@ -701,7 +812,10 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   <button
                     type="button"
                     disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
-                    onClick={() => setMode('p2p')}
+                    onClick={() => {
+                      setMode('p2p');
+                      if (parallelLanes === 6) setParallelLanes(4);
+                    }}
                     className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
                       mode === 'p2p' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                     }`}
@@ -711,7 +825,10 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   <button
                     type="button"
                     disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
-                    onClick={() => setMode('vault')}
+                    onClick={() => {
+                      setMode('vault');
+                      if (parallelLanes === 4) setParallelLanes(6);
+                    }}
                     className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
                       mode === 'vault' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                     }`}
@@ -736,7 +853,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   >
                     <option value={1}>1 lane (Sequential)</option>
                     <option value={2}>2 parallel lanes</option>
-                    <option value={4}>4 parallel lanes (Recommended)</option>
+                    <option value={4}>4 parallel lanes (Recommended P2P)</option>
+                    <option value={6}>6 parallel lanes (Optimal Vault)</option>
                     <option value={8}>8 parallel lanes (High-bandwidth)</option>
                   </select>
                 </div>
@@ -747,14 +865,21 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   </label>
                   <select
                     id="send-chunk"
-                    value={chunkSize}
+                    value={chunkSetting}
                     disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
-                    onChange={(e) => setChunkSize(Number(e.target.value))}
+                    onChange={(e) =>
+                      setChunkSetting(e.target.value === 'auto' ? 'auto' : Number(e.target.value))
+                    }
                     className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                   >
-                    <option value={262144}>256 KB segments</option>
+                    <option value="auto">
+                      Auto ({formatBytes(activeChunkSize)} for this route)
+                    </option>
                     <option value={524288}>512 KB segments</option>
                     <option value={1048576}>1 MB segments</option>
+                    <option value={4194304}>4 MB segments (Fast Vault)</option>
+                    <option value={8388608}>8 MB segments (Multi-GB Vault)</option>
+                    <option value={12582912}>12 MB segments (Max Vault speed)</option>
                   </select>
                 </div>
               </div>
@@ -807,6 +932,27 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 </div>
               )}
 
+              {vaultExceedsCapacity && vaultCapacity && selectedFile && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                    <span>
+                      {formatBytes(selectedFile.size)} exceeds this server&apos;s temporary vault free disk ({formatBytes(vaultCapacity.usableBytes)} available). Use Direct P2P (WebRTC) to stream up to 50 GB directly with zero server storage.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('p2p');
+                      setParallelLanes(4);
+                    }}
+                    className="rounded-md bg-amber-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-950 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Switch to Direct P2P
+                  </button>
+                </div>
+              )}
+
               {sendError && (
                 <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -819,7 +965,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 {(sendStatus === 'idle' || sendStatus === 'error') && (
                   <button
                     type="button"
-                    disabled={!selectedFile}
+                    disabled={!selectedFile || vaultExceedsCapacity}
                     onClick={() => void startSending()}
                     className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500 whitespace-nowrap shrink-0 cursor-pointer"
                   >
@@ -1061,10 +1207,24 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 />
               </div>
 
+              {supportsFileSystemAccess && (
+                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={streamDirectToDisk}
+                    onChange={(e) => setStreamDirectToDisk(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 accent-blue-700"
+                  />
+                  <span>
+                    Stream verified segments directly to disk file (recommended for files &gt;2 GB)
+                  </span>
+                </label>
+              )}
+
               <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => void startReceiving('p2p')}
+                  onClick={() => void startReceiving('p2p', undefined, undefined, streamDirectToDisk)}
                   className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Download className="h-4 w-4" />
@@ -1072,7 +1232,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 </button>
                 <button
                   type="button"
-                  onClick={() => void startReceiving('vault')}
+                  onClick={() => void startReceiving('vault', undefined, undefined, streamDirectToDisk)}
                   className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <ShieldCheck className="h-4 w-4" />
@@ -1209,20 +1369,26 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   </div>
                 </div>
 
-                {receivedBlobUrl && (
+                {(receivedBlobUrl || savedToDisk) && (
                   <div className="border-t border-slate-200 pt-5">
                     <div className="mb-3 flex items-center gap-2 text-xs font-medium text-emerald-700">
                       <CheckCircle2 className="h-4 w-4" />
-                      <span>All segments verified lossless</span>
+                      <span>
+                        {savedToDisk
+                          ? 'All segments verified lossless and written directly to disk'
+                          : 'All segments verified lossless'}
+                      </span>
                     </div>
-                    <a
-                      href={receivedBlobUrl}
-                      download={receiveManifest.fileName}
-                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap"
-                    >
-                      <Download className="h-4 w-4" />
-                      <span>Save Verified File ({formatBytes(receiveManifest.fileSize)})</span>
-                    </a>
+                    {receivedBlobUrl && (
+                      <a
+                        href={receivedBlobUrl}
+                        download={receiveManifest.fileName}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <Download className="h-4 w-4" />
+                        <span>Save Verified File ({formatBytes(receiveManifest.fileSize)})</span>
+                      </a>
+                    )}
                   </div>
                 )}
               </div>

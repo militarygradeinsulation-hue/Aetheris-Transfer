@@ -20,6 +20,25 @@ const VAULT_BASE_DIR = path.resolve(os.tmpdir(), 'aetheris-vault');
 
 fs.mkdirSync(VAULT_BASE_DIR, { recursive: true });
 
+interface VaultCapacityInfo {
+  freeBytes: number;
+  totalBytes: number;
+  usableBytes: number;
+}
+
+async function getVaultCapacity(): Promise<VaultCapacityInfo> {
+  try {
+    const stat = await fs.promises.statfs(VAULT_BASE_DIR);
+    const bsize = Number(stat.bsize || 4096);
+    const freeBytes = Math.max(0, Number(stat.bavail ?? stat.bfree ?? 0) * bsize);
+    const totalBytes = Math.max(0, Number(stat.blocks ?? 0) * bsize);
+    const usableBytes = Math.floor(freeBytes * 0.85);
+    return { freeBytes, totalBytes, usableBytes };
+  } catch {
+    return { freeBytes: 0, totalBytes: 0, usableBytes: 0 };
+  }
+}
+
 const SESSION_ID_RE = /^[a-zA-Z0-9_-]{6,48}$/;
 
 function isValidSessionId(id: unknown): id is string {
@@ -219,15 +238,27 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
 
   // --- Health & Telemetry ---
-  app.get('/api/health', (_req: Request, res: Response) => {
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const vaultCapacity = await getVaultCapacity();
     res.json({
       status: 'operational',
       service: 'aetheris-transfer-engine',
       timestamp: Date.now(),
       maxFileBytes: MAX_FILE_BYTES,
+      maxChunkBytes: MAX_SINGLE_CHUNK_BYTES,
+      vaultCapacity,
       activeSignalingRooms: signalingRooms.size,
       activeVaultSessions: vaultSessions.size,
       protocols: ['WebRTC-DataChannel', 'HTTPS-Chunk-Vault', 'WSS-Signaling'],
+    });
+  });
+
+  app.get('/api/vault/capacity', async (_req: Request, res: Response) => {
+    const vaultCapacity = await getVaultCapacity();
+    res.json({
+      ...vaultCapacity,
+      maxFileBytes: MAX_FILE_BYTES,
+      maxChunkBytes: MAX_SINGLE_CHUNK_BYTES,
     });
   });
 
@@ -291,6 +322,15 @@ async function startServer() {
     const sessionId = `aeth-${crypto.randomBytes(4).toString('hex')}`;
     const ttl = typeof ttlSeconds === 'number' && ttlSeconds >= 60 && ttlSeconds <= 86400 ? ttlSeconds : 3600;
 
+    const recommendedChunkBytes =
+      fileSize > 4 * 1024 * 1024 * 1024
+        ? 12 * 1024 * 1024
+        : fileSize > 512 * 1024 * 1024
+          ? 8 * 1024 * 1024
+          : fileSize > 64 * 1024 * 1024
+            ? 4 * 1024 * 1024
+            : 1048576;
+
     res.status(201).json({
       sessionId,
       appId,
@@ -300,7 +340,7 @@ async function startServer() {
       signalingPath: `/ws/signaling`,
       vaultInitPath: `/api/vault/sessions`,
       receivePath: `/?receive=${sessionId}`,
-      recommendedChunkBytes: fileSize > 1024 * 1024 * 1024 ? 1048576 : 524288,
+      recommendedChunkBytes,
       ttlSeconds: ttl,
       issuedAt: Date.now(),
     });
@@ -347,6 +387,17 @@ async function startServer() {
       }
       if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 200000) {
         res.status(400).json({ error: 'Invalid totalChunks count.' });
+        return;
+      }
+
+      const cap = await getVaultCapacity();
+      if (cap.freeBytes > 0 && fileSize > cap.usableBytes) {
+        const usableGb = (cap.usableBytes / (1024 * 1024 * 1024)).toFixed(2);
+        res.status(507).json({
+          error: `Temporary Vault currently has ${usableGb} GB available on server disk. Use Direct P2P (WebRTC) for files this size — peer-to-peer streams up to 50 GB directly with zero server storage.`,
+          usableBytes: cap.usableBytes,
+          freeBytes: cap.freeBytes,
+        });
         return;
       }
 
@@ -437,7 +488,21 @@ async function startServer() {
       return;
     }
 
-    await fs.promises.writeFile(chunkPath, chunkBuf);
+    try {
+      await fs.promises.writeFile(chunkPath, chunkBuf);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOSPC') {
+        void purgeVaultSession(id);
+        res.status(507).json({
+          error: 'Temporary Vault ran out of disk space. Switch to Direct P2P (WebRTC) for direct device-to-device streaming up to 50 GB.',
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to store vault chunk.' });
+      return;
+    }
+
     rec.uploadedChunks.add(chunkIndex);
     if (rec.uploadedChunks.size === rec.totalChunks) {
       rec.completed = true;

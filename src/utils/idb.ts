@@ -12,8 +12,11 @@ interface StoredChunk {
   data: ArrayBuffer;
 }
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -25,9 +28,23 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(MANIFEST_STORE, { keyPath: 'sessionId' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
+  return dbPromise;
 }
 
 export async function saveManifest(manifest: FileManifest): Promise<void> {
@@ -59,7 +76,12 @@ export async function saveChunk(sessionId: string, chunkIndex: number, data: Arr
     data,
   };
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(CHUNK_STORE, 'readwrite');
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction(CHUNK_STORE, 'readwrite', { durability: 'relaxed' });
+    } catch {
+      tx = db.transaction(CHUNK_STORE, 'readwrite');
+    }
     tx.objectStore(CHUNK_STORE).put(record);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
