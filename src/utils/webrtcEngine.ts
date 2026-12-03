@@ -14,6 +14,15 @@ import {
   saveManifest,
 } from './idb';
 import { AdaptiveCompressor, inflateChunk } from './compress';
+import {
+  SIGNATURE_BATCH,
+  base64ToBytes,
+  bytesToBase64,
+  weakChecksum,
+  type DeltaJob,
+  type DeltaWorkerMessage,
+} from './delta';
+import { formatBytes } from './format';
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -413,6 +422,7 @@ export class P2PSenderEngine {
   private compressor: AdaptiveCompressor;
   private activeTargetClientId: string | null = null;
   private pumpActive = false;
+  private signatureSending = false;
   private worker: Worker | null = null;
   private wakeLock: { release: () => Promise<void> } | null = null;
 
@@ -637,6 +647,8 @@ export class P2PSenderEngine {
           this.wakeLock = wl;
         });
         void this.pumpLanes();
+      } else if (msg.type === 'signature-request') {
+        void this.sendSignature();
       } else if (msg.type === 'chunk-ack') {
         this.ackedCount = Math.max(this.ackedCount, Number(msg.verifiedCount || 0));
         this.emitProgress();
@@ -654,6 +666,36 @@ export class P2PSenderEngine {
       }
     } catch {
       // Ignore malformed control payload
+    }
+  }
+
+  /** Delta sync: weak + SHA-256 fingerprint per chunk, streamed in batches. */
+  private async sendSignature(): Promise<void> {
+    if (this.signatureSending) return;
+    this.signatureSending = true;
+    try {
+      this.callbacks.onStatus('preparing', 'Fingerprinting file so the recipient can reuse its previous version');
+      const { chunkSize, totalChunks } = this.manifest;
+      for (let from = 0; from < totalChunks; from += SIGNATURE_BATCH) {
+        if (this.cancelled) return;
+        const to = Math.min(totalChunks, from + SIGNATURE_BATCH);
+        const weak: number[] = [];
+        const strong = new Uint8Array((to - from) * 32);
+        for (let i = from; i < to; i++) {
+          const start = i * chunkSize;
+          const bytes = new Uint8Array(
+            await this.file.slice(start, Math.min(this.file.size, start + chunkSize)).arrayBuffer()
+          );
+          const digest = crypto.subtle.digest('SHA-256', bytes);
+          weak.push(weakChecksum(bytes));
+          strong.set(new Uint8Array(await digest), (i - from) * 32);
+        }
+        this.sendControl({ type: 'signature', from, weak, strong: bytesToBase64(strong) });
+      }
+    } catch (err) {
+      this.callbacks.onError(err instanceof Error ? err.message : 'Failed to fingerprint file.');
+    } finally {
+      this.signatureSending = false;
     }
   }
 
@@ -1026,6 +1068,12 @@ export class P2PReceiverEngine {
   private laneBytes = new Map<number, number>();
   private cancelled = false;
   private senderCompletedSignal = false;
+  private baseFile: File | null = null;
+  private sigWeak: number[] = [];
+  private sigStrong: Uint8Array | null = null;
+  private sigReceived = 0;
+  private deltaWorker: Worker | null = null;
+  private localBytes = 0;
   private finalizing = false;
   private senderClientId: string | null = null;
   private worker: Worker | null = null;
@@ -1212,10 +1260,31 @@ export class P2PReceiverEngine {
           this.wakeLock = wl;
         });
 
+        if (this.baseFile && manifest.totalChunks > 0 && alreadyReceived.length < manifest.totalChunks) {
+          this.sigWeak = new Array(manifest.totalChunks).fill(0);
+          this.sigStrong = new Uint8Array(manifest.totalChunks * 32);
+          this.sigReceived = 0;
+          this.callbacks.onStatus('preparing', 'Requesting fingerprints to reuse your previous version');
+          this.sendControl({ type: 'signature-request' });
+          return;
+        }
+
         this.sendControl({
           type: 'resume-bitmap',
           receivedIndices: alreadyReceived,
         });
+      } else if (msg.type === 'signature' && this.manifest && this.sigStrong) {
+        const from = Number(msg.from);
+        const weak = Array.isArray(msg.weak) ? (msg.weak as number[]) : [];
+        const strong = base64ToBytes(String(msg.strong || ''));
+        if (!Number.isInteger(from) || from < 0 || from + weak.length > this.manifest.totalChunks) return;
+        if (strong.length !== weak.length * 32) return;
+        for (let j = 0; j < weak.length; j++) this.sigWeak[from + j] = weak[j] >>> 0;
+        this.sigStrong.set(strong, from * 32);
+        this.sigReceived += weak.length;
+        if (this.sigReceived >= this.manifest.totalChunks) {
+          await this.runDeltaMatch();
+        }
       } else if (msg.type === 'transfer-complete') {
         this.senderCompletedSignal = true;
         await this.tryFinalize();
@@ -1223,6 +1292,93 @@ export class P2PReceiverEngine {
     } catch (err) {
       this.callbacks.onError(err instanceof Error ? err.message : 'Control message error');
     }
+  }
+
+  /**
+   * Optional previous version of the incoming file. Set it before the manifest
+   * arrives. Matching chunks are copied from it locally instead of downloaded.
+   */
+  public setBaseFile(file: File | null): void {
+    this.baseFile = file;
+  }
+
+  private async runDeltaMatch(): Promise<void> {
+    const manifest = this.manifest!;
+    const base = this.baseFile!;
+    const strong = this.sigStrong!;
+    this.sigStrong = null;
+    this.callbacks.onStatus('preparing', 'Scanning previous version for reusable data');
+
+    let matches: Array<[number, number]> = [];
+    try {
+      matches = await new Promise<Array<[number, number]>>((resolve, reject) => {
+        const w = new Worker(new URL('../workers/deltaWorker.ts', import.meta.url), { type: 'module' });
+        this.deltaWorker = w;
+        w.onmessage = (e: MessageEvent<DeltaWorkerMessage>) => {
+          const m = e.data;
+          if (m.type === 'progress') {
+            const pct = Math.round((m.scannedBytes / Math.max(1, m.totalBytes)) * 100);
+            this.callbacks.onStatus(
+              'preparing',
+              `Scanning previous version: ${pct}% (${m.matched} chunks reusable so far)`
+            );
+          } else if (m.type === 'done') {
+            w.terminate();
+            resolve(m.matches);
+          } else {
+            w.terminate();
+            reject(new Error(m.message));
+          }
+        };
+        w.onerror = (ev) => {
+          w.terminate();
+          reject(new Error(ev.message || 'Delta worker failed'));
+        };
+        const job: DeltaJob = {
+          type: 'match',
+          baseFile: base,
+          chunkSize: manifest.chunkSize,
+          fileSize: manifest.fileSize,
+          totalChunks: manifest.totalChunks,
+          weak: this.sigWeak,
+          strong,
+          skip: Array.from(this.verifiedSet),
+        };
+        w.postMessage(job);
+      });
+    } catch {
+      matches = []; // Fall back to a full download.
+    } finally {
+      this.deltaWorker = null;
+      this.sigWeak = [];
+    }
+    if (this.cancelled) return;
+
+    let reused = 0;
+    for (const [idx, offset] of matches) {
+      if (this.verifiedSet.has(idx)) continue;
+      const len = Math.min(manifest.chunkSize, manifest.fileSize - idx * manifest.chunkSize);
+      const data = await base.slice(offset, offset + len).arrayBuffer();
+      await saveChunk(manifest.sessionId, idx, data);
+      this.verifiedSet.add(idx);
+      this.bytesReceived += len;
+      reused += len;
+    }
+    this.localBytes += reused;
+    this.startTime = performance.now();
+
+    const needed = manifest.totalChunks - this.verifiedSet.size;
+    this.callbacks.onStatus(
+      'transferring',
+      reused > 0
+        ? `Reused ${formatBytes(reused)} from previous version. Downloading ${needed} changed chunk(s).`
+        : 'No reusable data in previous version. Downloading full file.'
+    );
+    this.emitProgress();
+    this.sendControl({
+      type: 'resume-bitmap',
+      receivedIndices: Array.from(this.verifiedSet).sort((a, b) => a - b),
+    });
   }
 
   private ensureWorker(): Worker {
@@ -1426,8 +1582,9 @@ export class P2PReceiverEngine {
   private emitProgress(): void {
     if (!this.manifest) return;
     const elapsedSec = Math.max(0.05, (performance.now() - this.startTime) / 1000);
-    const throughputMbps = (this.bytesReceived * 8) / (elapsedSec * 1_000_000);
-    const bytesPerSec = this.bytesReceived / elapsedSec;
+    const networkBytes = Math.max(0, this.bytesReceived - this.localBytes);
+    const throughputMbps = (networkBytes * 8) / (elapsedSec * 1_000_000);
+    const bytesPerSec = networkBytes / elapsedSec;
     const remainingBytes = Math.max(0, this.manifest.fileSize - this.bytesReceived);
     const etaSeconds = bytesPerSec > 0 ? remainingBytes / bytesPerSec : 0;
 
@@ -1456,6 +1613,7 @@ export class P2PReceiverEngine {
 
   public destroy(): void {
     this.cancelled = true;
+    this.deltaWorker?.terminate();
     this.worker?.postMessage({ type: 'abort' });
     this.worker?.terminate();
     this.worker = null;

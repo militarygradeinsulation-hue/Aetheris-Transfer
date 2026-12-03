@@ -116,6 +116,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
   // --- Receive State ---
   const [receiveInput, setReceiveInput] = useState<string>('');
+  const [baseVersionFile, setBaseVersionFile] = useState<File | null>(null);
   const [receiveKey, setReceiveKey] = useState<string | null>(null);
   const [receiveMode, setReceiveMode] = useState<TransferMode>('p2p');
   const [receiveStatus, setReceiveStatus] = useState<TransferStatus>('idle');
@@ -466,6 +467,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           setReceiveStatus('error');
         },
       });
+      engine.setBaseFile(baseVersionFile);
       receiverEngineRef.current = engine;
       await engine.start();
     } else {
@@ -1061,6 +1063,26 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   placeholder="https://…/?receive=aeth-4a91c2#key=… or aeth-4a91c2"
                   className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
                 />
+              </div>
+
+              <div>
+                <label htmlFor="rx-base" className="text-xs font-medium text-slate-700">
+                  Previous version (optional): download only what changed
+                </label>
+                <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                  <input
+                    id="rx-base"
+                    type="file"
+                    disabled={receiveStatus !== 'idle' && receiveStatus !== 'error'}
+                    onChange={(e) => setBaseVersionFile(e.target.files?.[0] ?? null)}
+                    className="block text-sm text-slate-700 file:mr-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-3 file:py-2 file:text-sm file:font-medium file:text-slate-800 hover:file:bg-slate-50"
+                  />
+                  {baseVersionFile && (
+                    <span className="text-xs text-slate-500">
+                      Reusing matching data from {baseVersionFile.name}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
