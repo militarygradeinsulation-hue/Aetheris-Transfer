@@ -83,7 +83,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [dragActive, setDragActive] = useState(false);
   const [mode, setMode] = useState<TransferMode>('p2p');
   const [parallelLanes, setParallelLanes] = useState<number>(4);
-  const [chunkSize, setChunkSize] = useState<number>(524288);
+  const [chunkSize, setChunkSize] = useState<number>(2097152);
   const [e2eeEnabled, setE2eeEnabled] = useState<boolean>(true);
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
   const [burnAfterDownload, setBurnAfterDownload] = useState<boolean>(false);
@@ -755,6 +755,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     <option value={262144}>256 KB segments</option>
                     <option value={524288}>512 KB segments</option>
                     <option value={1048576}>1 MB segments</option>
+                    <option value={2097152}>2 MB segments (fast)</option>
+                    <option value={4194304}>4 MB segments (LAN / gigabit)</option>
                   </select>
                 </div>
               </div>

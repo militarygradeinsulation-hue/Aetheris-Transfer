@@ -14,22 +14,53 @@ import {
   saveManifest,
 } from './idb';
 
-const ICE_SERVERS: RTCIceServer[] = [
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
+
+// TURN servers come from the server (/api/ice-config) so credentials stay out of the bundle.
+// With TURN, peers behind strict NATs keep a direct-speed media path instead of
+// dropping to the slow HTTP relay.
+let iceServersPromise: Promise<RTCIceServer[]> | null = null;
+function getIceServers(): Promise<RTCIceServer[]> {
+  if (!iceServersPromise) {
+    iceServersPromise = fetch('/api/ice-config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) =>
+        j && Array.isArray(j.iceServers) && j.iceServers.length > 0
+          ? (j.iceServers as RTCIceServer[])
+          : DEFAULT_ICE_SERVERS
+      )
+      .catch(() => DEFAULT_ICE_SERVERS);
+  }
+  return iceServersPromise;
+}
+// Warm the ICE config at load so negotiation never waits on it.
+if (typeof window !== 'undefined') void getIceServers();
 
 // 52-byte binary frame header:
 // [0..3] chunkIndex, [4..7] sliceIndex, [8..11] sliceCount,
 // [12..15] slicePayloadLen, [16..47] plainSha256 (32B), [48..51] flags
 const HEADER_BYTES = 52;
-const WEBRTC_SLICE_BYTES = 32 * 1024;
-const WEBRTC_HIGH_WATER_MARK = 2 * 1024 * 1024;
+// Slice size adapts to the negotiated SCTP max message size (up to 256 KB).
+// Larger messages cut per-message overhead in the SCTP stack by ~8x vs 32 KB.
+const WEBRTC_MIN_SLICE_BYTES = 16 * 1024;
+const WEBRTC_MAX_SLICE_BYTES = 256 * 1024;
+// Per-lane send buffer. Chrome closes a channel above 16 MB buffered, so stay well below.
+const WEBRTC_HIGH_WATER_MARK = 8 * 1024 * 1024;
+const WEBRTC_LOW_WATER_MARK = 2 * 1024 * 1024;
 const WS_HIGH_WATER_MARK = 4 * 1024 * 1024;
 const WEBRTC_CONNECT_TIMEOUT_MS = 5000;
 const WS_FALLBACK_TIMEOUT_MS = 2000;
+
+interface PreparedChunk {
+  chunkIndex: number;
+  plainLen: number;
+  plainHash: Uint8Array;
+  wireBytes: Uint8Array;
+  encrypted: boolean;
+}
 
 export type ActiveTransport = 'webrtc' | 'ws-relay' | 'http-relay';
 
@@ -462,7 +493,7 @@ export class P2PSenderEngine {
       }
     }, WEBRTC_CONNECT_TIMEOUT_MS);
 
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const pc = new RTCPeerConnection({ iceServers: await getIceServers() });
     this.pc = pc;
 
     pc.onicecandidate = (e) => {
@@ -509,7 +540,7 @@ export class P2PSenderEngine {
     for (let i = 0; i < this.manifest.parallelLanes; i++) {
       const dc = pc.createDataChannel(`aetheris-lane-${i}`, { ordered: true });
       dc.binaryType = 'arraybuffer';
-      dc.bufferedAmountLowThreshold = 256 * 1024;
+      dc.bufferedAmountLowThreshold = WEBRTC_LOW_WATER_MARK;
       this.dataLanes.push(dc);
     }
 
@@ -678,70 +709,104 @@ export class P2PSenderEngine {
     });
   }
 
+  private async prepareChunk(chunkIndex: number): Promise<PreparedChunk> {
+    const start = chunkIndex * this.manifest.chunkSize;
+    const end = Math.min(this.file.size, start + this.manifest.chunkSize);
+    const plainBuf = await this.file.slice(start, end).arrayBuffer();
+    const useEnc = Boolean(this.manifest.encrypted && this.encryptionKey && this.ivPrefix);
+    // Hash and encrypt run in parallel on the native crypto thread pool.
+    const [hashBuf, wirePayload] = await Promise.all([
+      crypto.subtle.digest('SHA-256', plainBuf),
+      useEnc
+        ? encryptChunk(this.encryptionKey!, this.ivPrefix!, chunkIndex, plainBuf)
+        : Promise.resolve(plainBuf),
+    ]);
+    return {
+      chunkIndex,
+      plainLen: plainBuf.byteLength,
+      plainHash: new Uint8Array(hashBuf),
+      wireBytes: new Uint8Array(wirePayload),
+      encrypted: useEnc,
+    };
+  }
+
+  private getWebRtcSliceBytes(): number {
+    const negotiated = this.pc?.sctp?.maxMessageSize;
+    const cap = typeof negotiated === 'number' && negotiated > 0 && Number.isFinite(negotiated)
+      ? negotiated
+      : 64 * 1024;
+    return Math.max(
+      WEBRTC_MIN_SLICE_BYTES,
+      Math.min(WEBRTC_MAX_SLICE_BYTES, cap) - HEADER_BYTES
+    );
+  }
+
   private async runWebRtcLaneWorker(dc: RTCDataChannel, laneIdx: number): Promise<void> {
     const isOpen = await this.waitForChannelOpen(dc);
     if (!isOpen) return;
 
-    while (!this.paused && !this.cancelled && this.pendingQueue.length > 0 && dc.readyState === 'open') {
-      const chunkIndex = this.pendingQueue.shift();
-      if (chunkIndex === undefined) break;
+    const sliceBytes = this.getWebRtcSliceBytes();
+    const waitForDrain = () =>
+      new Promise<void>((resolve) => {
+        const done = () => {
+          dc.removeEventListener('bufferedamountlow', done);
+          dc.removeEventListener('close', done);
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(done, 250);
+        dc.addEventListener('bufferedamountlow', done);
+        dc.addEventListener('close', done);
+      });
 
-      const start = chunkIndex * this.manifest.chunkSize;
-      const end = Math.min(this.file.size, start + this.manifest.chunkSize);
-      const plainBuf = await this.file.slice(start, end).arrayBuffer();
-      const plainHash = new Uint8Array(await crypto.subtle.digest('SHA-256', plainBuf));
+    // Pipeline: disk read + hash + encrypt of chunk N+1 overlaps the send of chunk N.
+    const takeNext = (): Promise<PreparedChunk> | null => {
+      const idx = this.pendingQueue.shift();
+      return idx === undefined ? null : this.prepareChunk(idx);
+    };
+    let nextPrep = takeNext();
+    let current: PreparedChunk | null = null;
 
-      let wirePayload = plainBuf;
-      let isEncrypted = false;
-      if (this.manifest.encrypted && this.encryptionKey && this.ivPrefix) {
-        wirePayload = await encryptChunk(this.encryptionKey, this.ivPrefix, chunkIndex, plainBuf);
-        isEncrypted = true;
-      }
+    try {
+      while (nextPrep && !this.paused && !this.cancelled && dc.readyState === 'open') {
+        current = await nextPrep;
+        nextPrep = takeNext();
 
-      const wireBytes = new Uint8Array(wirePayload);
-      const sliceCount = Math.max(1, Math.ceil(wireBytes.byteLength / WEBRTC_SLICE_BYTES));
+        const { chunkIndex, wireBytes, plainHash, encrypted, plainLen } = current;
+        const sliceCount = Math.max(1, Math.ceil(wireBytes.byteLength / sliceBytes));
 
-      for (let s = 0; s < sliceCount; s++) {
-        if (this.paused || this.cancelled || dc.readyState !== 'open') {
-          this.pendingQueue.unshift(chunkIndex);
-          return;
+        for (let s = 0; s < sliceCount; s++) {
+          if (this.paused || this.cancelled || dc.readyState !== 'open') return;
+          while (dc.bufferedAmount > WEBRTC_HIGH_WATER_MARK && dc.readyState === 'open') {
+            await waitForDrain();
+          }
+          if (dc.readyState !== 'open') return;
+          const sliceStart = s * sliceBytes;
+          const sliceEnd = Math.min(wireBytes.byteLength, sliceStart + sliceBytes);
+          dc.send(
+            encodeSliceFrame(chunkIndex, s, sliceCount, plainHash, encrypted, wireBytes.subarray(sliceStart, sliceEnd))
+          );
         }
 
-        if (dc.bufferedAmount > WEBRTC_HIGH_WATER_MARK) {
-          await new Promise<void>((resolve) => {
-            const handler = () => {
-              dc.removeEventListener('bufferedamountlow', handler);
-              resolve();
-            };
-            dc.addEventListener('bufferedamountlow', handler);
-            setTimeout(resolve, 40);
-          });
-        }
-
-        const sliceStart = s * WEBRTC_SLICE_BYTES;
-        const sliceEnd = Math.min(wireBytes.byteLength, sliceStart + WEBRTC_SLICE_BYTES);
-        const frame = encodeSliceFrame(
-          chunkIndex,
-          s,
-          sliceCount,
-          plainHash,
-          isEncrypted,
-          wireBytes.subarray(sliceStart, sliceEnd)
-        );
-        dc.send(frame);
+        this.sentChunkSet.add(chunkIndex);
+        this.bytesSent += plainLen;
+        current = null;
+        const metric = this.laneMetrics[laneIdx];
+        metric.bytesTransferred += plainLen;
+        metric.activeChunk = chunkIndex;
+        const totalElapsed = Math.max(0.05, (performance.now() - this.startTime) / 1000);
+        metric.throughputMbps = (metric.bytesTransferred * 8) / (totalElapsed * 1_000_000);
+        this.emitProgress();
       }
-
-      this.sentChunkSet.add(chunkIndex);
-      this.bytesSent += plainBuf.byteLength;
-      const metric = this.laneMetrics[laneIdx];
-      metric.bytesTransferred += plainBuf.byteLength;
-      metric.activeChunk = chunkIndex;
-      const totalElapsed = Math.max(0.05, (performance.now() - this.startTime) / 1000);
-      metric.throughputMbps = (metric.bytesTransferred * 8) / (totalElapsed * 1_000_000);
-      this.emitProgress();
+    } finally {
+      // Return unsent work to the queue so resume / relay fallback picks it up.
+      if (current) this.pendingQueue.unshift(current.chunkIndex);
+      if (nextPrep) {
+        const pending = await nextPrep.catch(() => null);
+        if (pending) this.pendingQueue.unshift(pending.chunkIndex);
+      }
+      this.laneMetrics[laneIdx].activeChunk = null;
     }
-
-    this.laneMetrics[laneIdx].activeChunk = null;
   }
 
   private async runWsRelayWorker(): Promise<boolean> {
@@ -1035,12 +1100,13 @@ export class P2PReceiverEngine {
 
   private async handleOffer(sdp: RTCSessionDescriptionInit, senderClientId: string): Promise<void> {
     this.pc?.close();
+    this.pc = null;
     this.pendingIceCandidates = [];
     this.transport = 'webrtc';
     this.callbacks.onTransportChange?.('webrtc');
     this.callbacks.onStatus('connecting', 'Negotiating direct WebRTC peer connection');
 
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const pc = new RTCPeerConnection({ iceServers: await getIceServers() });
     this.pc = pc;
 
     pc.onicecandidate = (e) => {
