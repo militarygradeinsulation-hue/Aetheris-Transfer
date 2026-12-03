@@ -108,14 +108,26 @@ const sweeper = setInterval(() => {
 }, 15_000);
 sweeper.unref();
 
-// --- WebRTC Signaling Rooms ---
-interface SignalingRoom {
-  id: string;
-  sender: WebSocket | null;
-  receivers: Map<string, WebSocket>;
-  createdAt: number;
+// --- Hybrid Signaling Rooms (WebSocket + HTTPS SSE/POST + Encrypted Chunk Relay) ---
+interface PeerEndpoint {
+  clientId: string;
+  role: 'sender' | 'receiver';
+  ws: WebSocket | null;
+  sseRes: Response | null;
+  lastSeenAt: number;
 }
 
+interface SignalingRoom {
+  id: string;
+  sender: PeerEndpoint | null;
+  receivers: Map<string, PeerEndpoint>;
+  relayChunks: Map<number, Buffer>;
+  relayBytes: number;
+  createdAt: number;
+  lastActivityAt: number;
+}
+
+const MAX_ROOM_RELAY_BYTES = 64 * 1024 * 1024; // 64 MB rolling relay window per room
 const signalingRooms = new Map<string, SignalingRoom>();
 
 interface SocketMeta {
@@ -126,17 +138,80 @@ interface SocketMeta {
 
 const socketMeta = new WeakMap<WebSocket, SocketMeta>();
 
+function getOrCreateRoom(sessionId: string): SignalingRoom {
+  let room = signalingRooms.get(sessionId);
+  if (!room) {
+    room = {
+      id: sessionId,
+      sender: null,
+      receivers: new Map(),
+      relayChunks: new Map(),
+      relayBytes: 0,
+      createdAt: Date.now(),
+      lastActivityAt: Date.now(),
+    };
+    signalingRooms.set(sessionId, room);
+  }
+  room.lastActivityAt = Date.now();
+  return room;
+}
+
 function sendWs(ws: WebSocket | null | undefined, payload: unknown) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
   }
 }
 
+function dispatchToPeer(peer: PeerEndpoint | null | undefined, payload: unknown) {
+  if (!peer) return;
+  if (peer.ws && peer.ws.readyState === WebSocket.OPEN) {
+    peer.ws.send(JSON.stringify(payload));
+    return;
+  }
+  if (peer.sseRes && !peer.sseRes.writableEnded) {
+    peer.sseRes.write(`data: ${JSON.stringify(payload)}\n\n`);
+  }
+}
+
+function isPeerOnline(peer: PeerEndpoint | null | undefined): boolean {
+  if (!peer) return false;
+  if (peer.ws && peer.ws.readyState === WebSocket.OPEN) return true;
+  if (peer.sseRes && !peer.sseRes.writableEnded) return true;
+  return Date.now() - peer.lastSeenAt < 45_000;
+}
+
+function cleanupRoomIfEmpty(sessionId: string) {
+  const room = signalingRooms.get(sessionId);
+  if (!room) return;
+  const senderAlive = isPeerOnline(room.sender);
+  let activeRx = 0;
+  for (const rx of room.receivers.values()) {
+    if (isPeerOnline(rx)) activeRx += 1;
+  }
+  if (!senderAlive && activeRx === 0 && Date.now() - room.lastActivityAt > 120_000) {
+    room.relayChunks.clear();
+    room.relayBytes = 0;
+    signalingRooms.delete(sessionId);
+  }
+}
+
+const roomSweeper = setInterval(() => {
+  for (const id of Array.from(signalingRooms.keys())) {
+    cleanupRoomIfEmpty(id);
+  }
+}, 30_000);
+roomSweeper.unref();
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
 
   app.use('/api/vault/sessions/:id/chunks/:index', express.raw({
+    type: 'application/octet-stream',
+    limit: MAX_SINGLE_CHUNK_BYTES,
+  }));
+
+  app.use('/api/rooms/:id/relay-chunk/:index', express.raw({
     type: 'application/octet-stream',
     limit: MAX_SINGLE_CHUNK_BYTES,
   }));
@@ -473,17 +548,265 @@ async function startServer() {
     res.json({ deleted, id });
   });
 
+  // --- HTTPS SSE + POST Room Signaling & Relay Fallback ---
+  app.get('/api/rooms/:id/events', (req: Request, res: Response) => {
+    const sessionId = req.params.id;
+    const role = req.query.role === 'sender' ? 'sender' : req.query.role === 'receiver' ? 'receiver' : null;
+    const clientId = typeof req.query.clientId === 'string' && req.query.clientId.length <= 64
+      ? req.query.clientId
+      : crypto.randomUUID();
+
+    if (!isValidSessionId(sessionId) || !role) {
+      res.status(400).json({ error: 'Invalid sessionId or role.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const room = getOrCreateRoom(sessionId);
+    let peer: PeerEndpoint;
+
+    if (role === 'sender') {
+      peer = room.sender ?? { clientId, role: 'sender', ws: null, sseRes: res, lastSeenAt: Date.now() };
+      peer.clientId = clientId;
+      peer.sseRes = res;
+      peer.lastSeenAt = Date.now();
+      room.sender = peer;
+
+      dispatchToPeer(peer, {
+        type: 'joined',
+        sessionId,
+        role: 'sender',
+        clientId,
+        receiverCount: room.receivers.size,
+      });
+
+      for (const [rxId, rxPeer] of room.receivers.entries()) {
+        dispatchToPeer(rxPeer, { type: 'sender-online', sessionId });
+        dispatchToPeer(peer, { type: 'receiver-joined', sessionId, clientId: rxId });
+      }
+    } else {
+      peer = room.receivers.get(clientId) ?? { clientId, role: 'receiver', ws: null, sseRes: res, lastSeenAt: Date.now() };
+      peer.sseRes = res;
+      peer.lastSeenAt = Date.now();
+      room.receivers.set(clientId, peer);
+
+      dispatchToPeer(peer, {
+        type: 'joined',
+        sessionId,
+        role: 'receiver',
+        clientId,
+        senderOnline: isPeerOnline(room.sender),
+      });
+
+      if (room.sender) {
+        dispatchToPeer(room.sender, { type: 'receiver-joined', sessionId, clientId });
+      }
+    }
+
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded) {
+        peer.lastSeenAt = Date.now();
+        res.write(': keepalive\n\n');
+      }
+    }, 15_000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      if (peer.sseRes === res) peer.sseRes = null;
+      if (role === 'sender' && room.sender === peer && !peer.ws) {
+        for (const rxPeer of room.receivers.values()) {
+          dispatchToPeer(rxPeer, { type: 'sender-offline', sessionId });
+        }
+      } else if (role === 'receiver' && !peer.ws) {
+        room.receivers.delete(clientId);
+        if (room.sender) {
+          dispatchToPeer(room.sender, { type: 'receiver-left', sessionId, clientId });
+        }
+      }
+      cleanupRoomIfEmpty(sessionId);
+    });
+  });
+
+  app.post('/api/rooms/:id/signal', (req: Request, res: Response) => {
+    const sessionId = req.params.id;
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const msg = req.body ?? {};
+    const role = msg.role === 'sender' ? 'sender' : msg.role === 'receiver' ? 'receiver' : null;
+    const clientId = typeof msg.clientId === 'string' ? msg.clientId : '';
+    if (!role || !clientId || typeof msg.type !== 'string') {
+      res.status(400).json({ error: 'Invalid signaling message.' });
+      return;
+    }
+
+    const room = getOrCreateRoom(sessionId);
+    const envelope = {
+      ...msg,
+      fromClientId: clientId,
+      fromRole: role,
+    };
+
+    if (role === 'sender') {
+      if (room.sender) room.sender.lastSeenAt = Date.now();
+      if (typeof msg.targetClientId === 'string') {
+        dispatchToPeer(room.receivers.get(msg.targetClientId), envelope);
+      } else {
+        for (const rxPeer of room.receivers.values()) {
+          dispatchToPeer(rxPeer, envelope);
+        }
+      }
+    } else {
+      const rx = room.receivers.get(clientId);
+      if (rx) rx.lastSeenAt = Date.now();
+      dispatchToPeer(room.sender, envelope);
+    }
+
+    res.json({ ok: true });
+  });
+
+  app.put('/api/rooms/:id/relay-chunk/:index', (req: Request, res: Response) => {
+    const sessionId = req.params.id;
+    const chunkIndex = Number(req.params.index);
+    if (!isValidSessionId(sessionId) || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 200000) {
+      res.status(400).json({ error: 'Invalid session or chunk index.' });
+      return;
+    }
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      res.status(400).json({ error: 'Empty chunk payload.' });
+      return;
+    }
+
+    const room = getOrCreateRoom(sessionId);
+    const existing = room.relayChunks.get(chunkIndex);
+    if (existing) room.relayBytes -= existing.length;
+
+    // Backpressure if rolling relay buffer exceeds cap
+    if (room.relayBytes + buf.length > MAX_ROOM_RELAY_BYTES) {
+      res.status(429).json({ error: 'Relay buffer full; retry shortly.' });
+      return;
+    }
+
+    room.relayChunks.set(chunkIndex, buf);
+    room.relayBytes += buf.length;
+
+    const targetClientId = req.header('x-target-client');
+    const event = { type: 'relay-chunk-ready', chunkIndex, bytes: buf.length };
+    if (targetClientId && room.receivers.has(targetClientId)) {
+      dispatchToPeer(room.receivers.get(targetClientId), event);
+    } else {
+      for (const rxPeer of room.receivers.values()) {
+        dispatchToPeer(rxPeer, event);
+      }
+    }
+
+    res.json({ ok: true, chunkIndex, bytes: buf.length });
+  });
+
+  app.get('/api/rooms/:id/relay-chunk/:index', (req: Request, res: Response) => {
+    const sessionId = req.params.id;
+    const chunkIndex = Number(req.params.index);
+    if (!isValidSessionId(sessionId) || !Number.isInteger(chunkIndex)) {
+      res.status(400).json({ error: 'Invalid session or chunk index.' });
+      return;
+    }
+    const room = signalingRooms.get(sessionId);
+    const buf = room?.relayChunks.get(chunkIndex);
+    if (!room || !buf) {
+      res.status(404).json({ error: 'Relay chunk not found.' });
+      return;
+    }
+
+    room.lastActivityAt = Date.now();
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.send(buf);
+
+    // Free memory promptly once delivered in single-receiver sessions
+    if (room.receivers.size <= 1) {
+      room.relayChunks.delete(chunkIndex);
+      room.relayBytes = Math.max(0, room.relayBytes - buf.length);
+    }
+  });
+
   // --- HTTP + WebSocket Server ---
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws/signaling' });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_SINGLE_CHUNK_BYTES + 4096,
+  });
+
+  const aliveMap = new WeakMap<WebSocket, boolean>();
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      if (reqUrl.pathname === '/ws/signaling') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      if (aliveMap.get(client) === false) {
+        client.terminate();
+        continue;
+      }
+      aliveMap.set(client, false);
+      client.ping();
+    }
+  }, 20_000);
+  heartbeat.unref();
 
   wss.on('connection', (ws: WebSocket) => {
     socketMeta.set(ws, {});
+    aliveMap.set(ws, true);
 
-    ws.on('message', (raw) => {
+    ws.on('pong', () => {
+      aliveMap.set(ws, true);
+    });
+
+    ws.on('message', (raw, isBinary) => {
+      const meta = socketMeta.get(ws);
+
+      // Binary frames are encrypted relay fallback chunks forwarded strictly within the room
+      if (isBinary) {
+        if (!meta?.sessionId) return;
+        const room = signalingRooms.get(meta.sessionId);
+        if (!room) return;
+        room.lastActivityAt = Date.now();
+
+        if (meta.role === 'sender') {
+          for (const rxPeer of room.receivers.values()) {
+            if (rxPeer.ws && rxPeer.ws.readyState === WebSocket.OPEN) {
+              rxPeer.ws.send(raw, { binary: true });
+            }
+          }
+        } else if (room.sender?.ws && room.sender.ws.readyState === WebSocket.OPEN) {
+          room.sender.ws.send(raw, { binary: true });
+        }
+        return;
+      }
+
       try {
         const msg = JSON.parse(raw.toString());
         if (!msg || typeof msg.type !== 'string') return;
+
+        if (msg.type === 'ping') {
+          sendWs(ws, { type: 'pong' });
+          return;
+        }
 
         if (msg.type === 'join') {
           const { sessionId, role, clientId } = msg;
@@ -492,16 +815,23 @@ async function startServer() {
             return;
           }
           const cid = typeof clientId === 'string' && clientId.length <= 64 ? clientId : crypto.randomUUID();
-          let room = signalingRooms.get(sessionId);
-          if (!room) {
-            room = { id: sessionId, sender: null, receivers: new Map(), createdAt: Date.now() };
-            signalingRooms.set(sessionId, room);
-          }
+          const room = getOrCreateRoom(sessionId);
 
           socketMeta.set(ws, { sessionId, role, clientId: cid });
 
           if (role === 'sender') {
-            room.sender = ws;
+            const peer: PeerEndpoint = room.sender ?? {
+              clientId: cid,
+              role: 'sender',
+              ws,
+              sseRes: null,
+              lastSeenAt: Date.now(),
+            };
+            peer.clientId = cid;
+            peer.ws = ws;
+            peer.lastSeenAt = Date.now();
+            room.sender = peer;
+
             sendWs(ws, {
               type: 'joined',
               sessionId,
@@ -509,38 +839,48 @@ async function startServer() {
               clientId: cid,
               receiverCount: room.receivers.size,
             });
-            // Notify existing receivers that sender is online
-            for (const [rxId, rxWs] of room.receivers.entries()) {
-              sendWs(rxWs, { type: 'sender-online', sessionId });
+            for (const [rxId, rxPeer] of room.receivers.entries()) {
+              dispatchToPeer(rxPeer, { type: 'sender-online', sessionId });
               sendWs(ws, { type: 'receiver-joined', sessionId, clientId: rxId });
             }
           } else {
-            room.receivers.set(cid, ws);
+            const peer: PeerEndpoint = room.receivers.get(cid) ?? {
+              clientId: cid,
+              role: 'receiver',
+              ws,
+              sseRes: null,
+              lastSeenAt: Date.now(),
+            };
+            peer.ws = ws;
+            peer.lastSeenAt = Date.now();
+            room.receivers.set(cid, peer);
+
             sendWs(ws, {
               type: 'joined',
               sessionId,
               role: 'receiver',
               clientId: cid,
-              senderOnline: Boolean(room.sender && room.sender.readyState === WebSocket.OPEN),
+              senderOnline: isPeerOnline(room.sender),
             });
             if (room.sender) {
-              sendWs(room.sender, { type: 'receiver-joined', sessionId, clientId: cid });
+              dispatchToPeer(room.sender, { type: 'receiver-joined', sessionId, clientId: cid });
             }
           }
           return;
         }
 
-        const meta = socketMeta.get(ws);
         if (!meta?.sessionId) return;
         const room = signalingRooms.get(meta.sessionId);
         if (!room) return;
+        room.lastActivityAt = Date.now();
 
-        // Forward WebRTC signaling payloads strictly within the room
+        // Forward WebRTC signaling + encrypted relay control payloads strictly within the room (WS or SSE)
         if (
           msg.type === 'offer' ||
           msg.type === 'answer' ||
           msg.type === 'ice-candidate' ||
-          msg.type === 'transfer-control'
+          msg.type === 'transfer-control' ||
+          msg.type === 'relay-control'
         ) {
           const envelope = {
             ...msg,
@@ -550,14 +890,14 @@ async function startServer() {
 
           if (meta.role === 'sender') {
             if (typeof msg.targetClientId === 'string') {
-              sendWs(room.receivers.get(msg.targetClientId), envelope);
+              dispatchToPeer(room.receivers.get(msg.targetClientId), envelope);
             } else {
-              for (const rxWs of room.receivers.values()) {
-                sendWs(rxWs, envelope);
+              for (const rxPeer of room.receivers.values()) {
+                dispatchToPeer(rxPeer, envelope);
               }
             }
           } else {
-            sendWs(room.sender, envelope);
+            dispatchToPeer(room.sender, envelope);
           }
         }
       } catch {
@@ -571,21 +911,31 @@ async function startServer() {
       const room = signalingRooms.get(meta.sessionId);
       if (!room) return;
 
-      if (meta.role === 'sender' && room.sender === ws) {
-        room.sender = null;
-        for (const rxWs of room.receivers.values()) {
-          sendWs(rxWs, { type: 'sender-offline', sessionId: meta.sessionId });
+      if (meta.role === 'sender' && room.sender?.ws === ws) {
+        room.sender.ws = null;
+        if (!room.sender.sseRes) {
+          for (const rxPeer of room.receivers.values()) {
+            dispatchToPeer(rxPeer, { type: 'sender-offline', sessionId: meta.sessionId });
+          }
         }
       } else if (meta.role === 'receiver' && meta.clientId) {
-        room.receivers.delete(meta.clientId);
-        if (room.sender) {
-          sendWs(room.sender, { type: 'receiver-left', sessionId: meta.sessionId, clientId: meta.clientId });
+        const rxPeer = room.receivers.get(meta.clientId);
+        if (rxPeer && rxPeer.ws === ws) {
+          rxPeer.ws = null;
+          if (!rxPeer.sseRes) {
+            room.receivers.delete(meta.clientId);
+            if (room.sender) {
+              dispatchToPeer(room.sender, {
+                type: 'receiver-left',
+                sessionId: meta.sessionId,
+                clientId: meta.clientId,
+              });
+            }
+          }
         }
       }
 
-      if (!room.sender && room.receivers.size === 0) {
-        signalingRooms.delete(meta.sessionId);
-      }
+      cleanupRoomIfEmpty(meta.sessionId);
     });
   });
 
@@ -593,7 +943,11 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: process.env.DISABLE_HMR !== 'true' },
+      server: {
+        middlewareMode: true,
+        hmr: { server, path: '/__vite_hmr' },
+        watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

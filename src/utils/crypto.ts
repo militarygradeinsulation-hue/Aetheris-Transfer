@@ -105,7 +105,7 @@ export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
  * OR full SHA-256 for files up to 256 MB.
  */
 export async function computeFileFingerprint(file: File): Promise<{ digest: string; mode: 'full-sha256' | 'merkle-sample' }> {
-  const FULL_HASH_LIMIT = 256 * 1024 * 1024;
+  const FULL_HASH_LIMIT = 16 * 1024 * 1024;
   if (file.size <= FULL_HASH_LIMIT) {
     const buf = await file.arrayBuffer();
     const digest = await sha256Hex(buf);

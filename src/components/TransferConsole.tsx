@@ -33,7 +33,7 @@ import {
 import { formatBytes, formatCountdown, formatDuration } from '../utils/format';
 import { clearSessionStorage } from '../utils/idb';
 import { downloadFileFromVault, uploadFileToVault } from '../utils/vaultClient';
-import { P2PReceiverEngine, P2PSenderEngine } from '../utils/webrtcEngine';
+import { P2PReceiverEngine, P2PSenderEngine, type ActiveTransport } from '../utils/webrtcEngine';
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB
 
@@ -95,6 +95,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [shareUrl, setShareUrl] = useState<string>('');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedLink, setCopiedLink] = useState(false);
+  const [sendTransport, setSendTransport] = useState<ActiveTransport>('webrtc');
+  const [sendSignaling, setSendSignaling] = useState<'websocket' | 'https-sse' | null>(null);
 
   const [sendProgress, setSendProgress] = useState({
     completedChunks: 0,
@@ -123,6 +125,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [receivedBlobUrl, setReceivedBlobUrl] = useState<string | null>(null);
   const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null);
   const [previewChunkCount, setPreviewChunkCount] = useState<number>(0);
+  const [receiveTransport, setReceiveTransport] = useState<ActiveTransport>('webrtc');
+  const [receiveSignaling, setReceiveSignaling] = useState<'websocket' | 'https-sse' | null>(null);
 
   const [receiveProgress, setReceiveProgress] = useState({
     completedChunks: 0,
@@ -155,7 +159,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     onTabChange?.(tab);
   };
 
-  // Detect ?receive=... on initial page load
+  // Detect ?receive=... on initial page load and automatically connect
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const rxId = params.get('receive');
@@ -167,19 +171,18 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
       setReceiveKey(key);
       setActiveTab('receive');
 
-      // Check if session exists in Vault first; otherwise start P2P receiver automatically
       fetch(`/api/vault/sessions/${encodeURIComponent(rxId)}`)
         .then((res) => {
-          if (res.ok) {
-            setReceiveMode('vault');
-          } else {
-            setReceiveMode('p2p');
-          }
+          const detectedMode: TransferMode = res.ok ? 'vault' : 'p2p';
+          setReceiveMode(detectedMode);
+          void startReceiving(detectedMode, rxId, key);
         })
         .catch(() => {
           setReceiveMode('p2p');
+          void startReceiving('p2p', rxId, key);
         });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const fetchVaultSessions = useCallback(async () => {
@@ -323,24 +326,35 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
       });
 
       if (mode === 'p2p') {
-        const engine = new P2PSenderEngine(selectedFile, manifest, encKey, ivPrefix, {
-          onStatus: (status, detail) => {
-            setSendStatus(status);
-            if (detail) setSendDetail(detail);
+        setSendTransport('webrtc');
+        setSendSignaling(null);
+        const engine = new P2PSenderEngine(
+          selectedFile,
+          manifest,
+          encKey,
+          ivPrefix,
+          {
+            onStatus: (status, detail) => {
+              setSendStatus(status);
+              if (detail) setSendDetail(detail);
+            },
+            onTransportChange: (t) => setSendTransport(t),
+            onSignalingChange: (ch) => setSendSignaling(ch),
+            onProgress: (info) => setSendProgress(info),
+            onError: (msg) => {
+              setSendError(msg);
+              setSendStatus('error');
+            },
           },
-          onProgress: (info) => setSendProgress(info),
-          onError: (msg) => {
-            setSendError(msg);
-            setSendStatus('error');
-          },
-        });
+          exportedKey
+        );
         senderEngineRef.current = engine;
         engine.start();
       } else {
         const controller = new AbortController();
         vaultUploadAbortRef.current = controller;
         setSendStatus('transferring');
-        setSendDetail(`Uploading ${parallelLanes} encrypted lanes to ephemeral vault`);
+        setSendDetail(`Uploading ${parallelLanes} encrypted lanes in background worker`);
 
         await uploadFileToVault({
           sessionId,
@@ -350,6 +364,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           fileHash: digest,
           encrypted: e2eeEnabled,
           encryptionKey: encKey,
+          exportedKey,
           ivPrefix,
           ivBase,
           ttlSeconds,
@@ -402,10 +417,14 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     });
   };
 
-  const startReceiving = async (overrideMode?: TransferMode) => {
-    const parsed = parseReceiveInput(receiveInput);
+  const startReceiving = async (
+    overrideMode?: TransferMode,
+    overrideSid?: string,
+    overrideKey?: string | null
+  ) => {
+    const parsed = parseReceiveInput(overrideSid ?? receiveInput);
     const sid = parsed.sessionId;
-    const key = parsed.key || receiveKey;
+    const key = overrideKey !== undefined ? overrideKey : parsed.key || receiveKey;
 
     if (!sid || !/^[a-zA-Z0-9_-]{6,48}$/.test(sid)) {
       setReceiveError('Enter a valid Aetheris transfer ID or share link.');
@@ -418,11 +437,15 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     setReceiveMode(targetMode);
 
     if (targetMode === 'p2p') {
+      setReceiveTransport('webrtc');
+      setReceiveSignaling(null);
       const engine = new P2PReceiverEngine(sid, key, {
         onStatus: (status, detail) => {
           setReceiveStatus(status);
           if (detail) setReceiveDetail(detail);
         },
+        onTransportChange: (t) => setReceiveTransport(t),
+        onSignalingChange: (ch) => setReceiveSignaling(ch),
         onManifest: (manifest) => setReceiveManifest(manifest),
         onProgress: (info) => setReceiveProgress(info),
         onComplete: ({ blob }) => {
@@ -526,6 +549,21 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     if (receiveProgress.totalBytes <= 0) return 0;
     return Math.min(100, Math.round((receiveProgress.bytesTransferred / receiveProgress.totalBytes) * 100));
   }, [receiveProgress]);
+
+  // Keep tab title updated with live background progress
+  useEffect(() => {
+    const baseTitle = 'Aetheris Transfer — Direct 50 GB File Transfer Engine';
+    if (sendStatus === 'transferring' || sendStatus === 'verifying') {
+      document.title = `[Sending ${sendPct}%] Aetheris Transfer`;
+    } else if (receiveStatus === 'transferring' || receiveStatus === 'verifying') {
+      document.title = `[Receiving ${receivePct}%] Aetheris Transfer`;
+    } else {
+      document.title = baseTitle;
+    }
+    return () => {
+      document.title = baseTitle;
+    };
+  }, [sendStatus, sendPct, receiveStatus, receivePct]);
 
   const isPreviewableMedia = Boolean(
     receiveManifest &&
@@ -814,6 +852,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   </button>
                 )}
 
+                {sendStatus === 'connecting' && mode === 'p2p' && sendTransport === 'webrtc' && (
+                  <button
+                    type="button"
+                    onClick={() => senderEngineRef.current?.forceRelayFallback()}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>Use Encrypted Relay Now</span>
+                  </button>
+                )}
+
                 {sendStatus !== 'idle' && (
                   <button
                     type="button"
@@ -834,7 +883,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               <div className="space-y-6">
                 <div>
                   <div className="flex items-center justify-between text-xs text-slate-500">
-                    <span className="font-mono">{sendManifest.sessionId}</span>
+                    <span className="font-mono">
+                      {sendManifest.sessionId} ·{' '}
+                      {mode === 'vault'
+                        ? 'Temporary Vault'
+                        : sendTransport === 'webrtc'
+                          ? 'WebRTC P2P'
+                          : sendTransport === 'ws-relay'
+                            ? 'Encrypted WS Relay'
+                            : 'Encrypted HTTPS Relay'}
+                      {sendSignaling ? ` · ${sendSignaling === 'websocket' ? 'WS' : 'SSE'}` : ''}
+                    </span>
                     <span className="inline-flex items-center gap-1 font-medium text-slate-800">
                       {sendManifest.encrypted && <Lock className="h-3.5 w-3.5 text-blue-700" />}
                       {sendStatus === 'completed' ? 'Verified' : sendStatus.replace('-', ' ')}
@@ -884,6 +943,11 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                           <span>Open Receiver Tab</span>
                         </a>
                       </div>
+                      {typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-') && (
+                        <p className="text-[11px] leading-relaxed text-amber-700">
+                          You are on the private developer preview host; for separate phones or external devices, open the Shared App URL on both devices.
+                        </p>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1086,7 +1150,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               <div className="space-y-6">
                 <div>
                   <div className="flex items-center justify-between text-xs text-slate-500">
-                    <span className="font-mono">{receiveManifest.sessionId}</span>
+                    <span className="font-mono">
+                      {receiveManifest.sessionId} ·{' '}
+                      {receiveMode === 'vault'
+                        ? 'Temporary Vault'
+                        : receiveTransport === 'webrtc'
+                          ? 'WebRTC P2P'
+                          : receiveTransport === 'ws-relay'
+                            ? 'Encrypted WS Relay'
+                            : 'Encrypted HTTPS Relay'}
+                      {receiveSignaling ? ` · ${receiveSignaling === 'websocket' ? 'WS' : 'SSE'}` : ''}
+                    </span>
                     <span className="font-medium text-slate-800">{receiveStatus}</span>
                   </div>
                   <p className="mt-1.5 truncate text-base font-semibold text-slate-900">
@@ -1151,6 +1225,25 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     </a>
                   </div>
                 )}
+              </div>
+            ) : receiveStatus !== 'idle' ? (
+              <div className="flex h-full flex-col justify-center py-8">
+                <div className="text-xs font-medium text-blue-700">
+                  {receiveMode === 'vault'
+                    ? 'Temporary Vault'
+                    : receiveTransport === 'webrtc'
+                      ? 'WebRTC P2P'
+                      : receiveTransport === 'ws-relay'
+                        ? 'Encrypted WS Relay'
+                        : 'Encrypted HTTPS Relay'}
+                  {receiveSignaling ? ` · ${receiveSignaling === 'websocket' ? 'WS' : 'SSE'}` : ''}
+                </div>
+                <h4 className="mt-1.5 text-base font-semibold text-slate-900">
+                  {receiveStatus === 'error' ? 'Connection issue' : 'Establishing transfer session'}
+                </h4>
+                <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                  {receiveDetail || 'Connecting to signaling server and awaiting sender manifest…'}
+                </p>
               </div>
             ) : (
               <div className="flex h-full flex-col justify-center py-8">

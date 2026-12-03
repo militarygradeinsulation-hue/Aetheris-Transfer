@@ -17,13 +17,26 @@ import {
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
-const HEADER_BYTES = 44; // 4 chunkIndex + 4 payloadLen + 32 sha256 + 4 flags
-const HIGH_WATER_MARK = 4 * 1024 * 1024; // 4 MB per DataChannel buffer ceiling
+// 52-byte binary frame header:
+// [0..3] chunkIndex, [4..7] sliceIndex, [8..11] sliceCount,
+// [12..15] slicePayloadLen, [16..47] plainSha256 (32B), [48..51] flags
+const HEADER_BYTES = 52;
+const WEBRTC_SLICE_BYTES = 32 * 1024;
+const WEBRTC_HIGH_WATER_MARK = 2 * 1024 * 1024;
+const WS_HIGH_WATER_MARK = 4 * 1024 * 1024;
+const WEBRTC_CONNECT_TIMEOUT_MS = 5000;
+const WS_FALLBACK_TIMEOUT_MS = 2000;
+
+export type ActiveTransport = 'webrtc' | 'ws-relay' | 'http-relay';
 
 export interface EngineCallbacks {
   onStatus: (status: TransferStatus, detail?: string) => void;
+  onTransportChange?: (transport: ActiveTransport) => void;
+  onSignalingChange?: (channel: 'websocket' | 'https-sse') => void;
   onProgress: (info: {
     completedChunks: number;
     totalChunks: number;
@@ -45,37 +58,53 @@ function buildSignalingUrl(): string {
   return `${proto}//${window.location.host}/ws/signaling`;
 }
 
-function encodeChunkFrame(
+function encodeSliceFrame(
   chunkIndex: number,
+  sliceIndex: number,
+  sliceCount: number,
   sha256Bytes: Uint8Array,
   encrypted: boolean,
-  payload: ArrayBuffer
+  slicePayload: Uint8Array
 ): ArrayBuffer {
-  const frame = new ArrayBuffer(HEADER_BYTES + payload.byteLength);
+  const frame = new ArrayBuffer(HEADER_BYTES + slicePayload.byteLength);
   const view = new DataView(frame);
   view.setUint32(0, chunkIndex, false);
-  view.setUint32(4, payload.byteLength, false);
+  view.setUint32(4, sliceIndex, false);
+  view.setUint32(8, sliceCount, false);
+  view.setUint32(12, slicePayload.byteLength, false);
   const outBytes = new Uint8Array(frame);
-  outBytes.set(sha256Bytes.subarray(0, 32), 8);
-  view.setUint32(40, encrypted ? 1 : 0, false);
-  outBytes.set(new Uint8Array(payload), HEADER_BYTES);
+  outBytes.set(sha256Bytes.subarray(0, 32), 16);
+  view.setUint32(48, encrypted ? 1 : 0, false);
+  outBytes.set(slicePayload, HEADER_BYTES);
   return frame;
 }
 
-function decodeChunkFrame(frame: ArrayBuffer): {
+function decodeSliceFrame(frame: ArrayBuffer): {
   chunkIndex: number;
-  payloadLength: number;
+  sliceIndex: number;
+  sliceCount: number;
+  slicePayloadLen: number;
   expectedHash: Uint8Array;
   encrypted: boolean;
-  payload: ArrayBuffer;
+  payload: Uint8Array;
 } {
   const view = new DataView(frame);
   const chunkIndex = view.getUint32(0, false);
-  const payloadLength = view.getUint32(4, false);
-  const expectedHash = new Uint8Array(frame.slice(8, 40));
-  const encrypted = view.getUint32(40, false) === 1;
-  const payload = frame.slice(HEADER_BYTES, HEADER_BYTES + payloadLength);
-  return { chunkIndex, payloadLength, expectedHash, encrypted, payload };
+  const sliceIndex = view.getUint32(4, false);
+  const sliceCount = view.getUint32(8, false);
+  const slicePayloadLen = view.getUint32(12, false);
+  const expectedHash = new Uint8Array(frame.slice(16, 48));
+  const encrypted = view.getUint32(48, false) === 1;
+  const payload = new Uint8Array(frame, HEADER_BYTES, slicePayloadLen);
+  return {
+    chunkIndex,
+    sliceIndex,
+    sliceCount,
+    slicePayloadLen,
+    expectedHash,
+    encrypted,
+    payload,
+  };
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -86,11 +115,253 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+/**
+ * Yields to browser paint ONLY when tab is visible (via MessageChannel, avoiding setTimeout),
+ * and yields a microtask when hidden so background tabs are never throttled to 1s/tick.
+ */
+function yieldWithoutThrottle(): Promise<void> {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return Promise.resolve();
+  }
+  if (typeof MessageChannel !== 'undefined') {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+  return Promise.resolve();
+}
+
+async function acquireWakeLock(): Promise<{ release: () => Promise<void> } | null> {
+  try {
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+    };
+    if (nav.wakeLock && document.visibilityState === 'visible') {
+      return await nav.wakeLock.request('screen');
+    }
+  } catch {
+    // Ignore unsupported or denied wake lock
+  }
+  return null;
+}
+
+/**
+ * Dual-transport signaling client: prefers WebSocket, automatically falls back to HTTPS SSE + POST
+ * if WebSocket is blocked or takes >2s, and recovers on visibility/network changes.
+ */
+class DualSignalingClient {
+  public readonly clientId: string;
+  public ws: WebSocket | null = null;
+  private sse: EventSource | null = null;
+  private wsFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private closed = false;
+  private wsJoined = false;
+  private activeChannel: 'websocket' | 'https-sse' | null = null;
+
+  constructor(
+    private sessionId: string,
+    private role: 'sender' | 'receiver',
+    private handlers: {
+      onJson: (msg: Record<string, unknown>) => void | Promise<void>;
+      onBinary?: (buf: ArrayBuffer) => void | Promise<void>;
+      onChannelChange?: (ch: 'websocket' | 'https-sse') => void;
+      onError: (msg: string) => void;
+    }
+  ) {
+    this.clientId =
+      typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${role}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  public get isWsOpen(): boolean {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
+  public connect(): void {
+    this.closed = false;
+    this.connectWebSocket();
+
+    // If WS doesn't confirm join within 2s, automatically open HTTPS SSE signaling stream
+    this.wsFallbackTimer = setTimeout(() => {
+      if (!this.closed && !this.wsJoined) {
+        this.connectSse();
+      }
+    }, WS_FALLBACK_TIMEOUT_MS);
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibility);
+    }
+  }
+
+  private handleVisibility = () => {
+    if (this.closed || document.visibilityState !== 'visible') return;
+    if (!this.isWsOpen && (!this.sse || this.sse.readyState === EventSource.CLOSED)) {
+      this.connectWebSocket();
+      this.connectSse();
+    }
+  };
+
+  private connectWebSocket(): void {
+    if (this.closed) return;
+    try {
+      const ws = new WebSocket(buildSignalingUrl());
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (this.closed) {
+          ws.close();
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            type: 'join',
+            sessionId: this.sessionId,
+            role: this.role,
+            clientId: this.clientId,
+          })
+        );
+        if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+        this.keepaliveTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 15_000);
+      };
+
+      ws.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer) {
+          void this.handlers.onBinary?.(event.data);
+          return;
+        }
+        if (typeof event.data !== 'string') return;
+        try {
+          const msg = JSON.parse(event.data) as Record<string, unknown>;
+          if (msg.type === 'pong') return;
+          if (msg.type === 'joined') {
+            this.wsJoined = true;
+            if (this.wsFallbackTimer) {
+              clearTimeout(this.wsFallbackTimer);
+              this.wsFallbackTimer = null;
+            }
+            if (this.activeChannel !== 'websocket') {
+              this.activeChannel = 'websocket';
+              this.handlers.onChannelChange?.('websocket');
+            }
+            // Close redundant SSE if WS succeeded
+            if (this.sse) {
+              this.sse.close();
+              this.sse = null;
+            }
+          }
+          void this.handlers.onJson(msg);
+        } catch {
+          // ignore malformed payload
+        }
+      };
+
+      ws.onerror = () => {
+        if (!this.closed && !this.sse) {
+          this.connectSse();
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.keepaliveTimer) {
+          clearInterval(this.keepaliveTimer);
+          this.keepaliveTimer = null;
+        }
+        this.wsJoined = false;
+        if (!this.closed && !this.sse) {
+          this.connectSse();
+        }
+      };
+    } catch {
+      this.connectSse();
+    }
+  }
+
+  private connectSse(): void {
+    if (this.closed || this.sse) return;
+    const url = `/api/rooms/${encodeURIComponent(this.sessionId)}/events?role=${this.role}&clientId=${encodeURIComponent(this.clientId)}`;
+    const sse = new EventSource(url);
+    this.sse = sse;
+
+    sse.onopen = () => {
+      if (this.activeChannel !== 'https-sse') {
+        this.activeChannel = 'https-sse';
+        this.handlers.onChannelChange?.('https-sse');
+      }
+    };
+
+    sse.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data) as Record<string, unknown>;
+        void this.handlers.onJson(msg);
+      } catch {
+        // ignore malformed SSE event
+      }
+    };
+
+    sse.onerror = () => {
+      // EventSource natively auto-reconnects unless closed
+      if (sse.readyState === EventSource.CLOSED && !this.closed) {
+        this.sse = null;
+      }
+    };
+  }
+
+  public sendJson(payload: Record<string, unknown>): void {
+    if (this.closed) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(payload));
+      return;
+    }
+    void fetch(`/api/rooms/${encodeURIComponent(this.sessionId)}/signal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...payload,
+        role: this.role,
+        clientId: this.clientId,
+      }),
+    }).catch(() => {});
+  }
+
+  public sendBinary(frame: ArrayBuffer): boolean {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(frame);
+      return true;
+    }
+    return false;
+  }
+
+  public close(): void {
+    this.closed = true;
+    if (this.wsFallbackTimer) clearTimeout(this.wsFallbackTimer);
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibility);
+    }
+    this.ws?.close();
+    this.ws = null;
+    this.sse?.close();
+    this.sse = null;
+  }
+}
+
 export class P2PSenderEngine {
-  private ws: WebSocket | null = null;
+  private signaling: DualSignalingClient;
+  private connectWatchdog: ReturnType<typeof setTimeout> | null = null;
   private pc: RTCPeerConnection | null = null;
   private controlChannel: RTCDataChannel | null = null;
   private dataLanes: RTCDataChannel[] = [];
+  private pendingIceCandidates: RTCIceCandidateInit[] = [];
+  private transport: ActiveTransport = 'webrtc';
   private paused = false;
   private cancelled = false;
   private pendingQueue: number[] = [];
@@ -102,13 +373,16 @@ export class P2PSenderEngine {
   private laneMetrics: LaneMetrics[] = [];
   private activeTargetClientId: string | null = null;
   private pumpActive = false;
+  private worker: Worker | null = null;
+  private wakeLock: { release: () => Promise<void> } | null = null;
 
   constructor(
     private file: File,
     private manifest: FileManifest,
     private encryptionKey: CryptoKey | null,
     private ivPrefix: Uint8Array | null,
-    private callbacks: EngineCallbacks
+    private callbacks: EngineCallbacks,
+    private exportedKeyBase64: string | null = null
   ) {
     this.laneMetrics = Array.from({ length: manifest.parallelLanes }, (_, i) => ({
       laneId: i,
@@ -116,105 +390,179 @@ export class P2PSenderEngine {
       activeChunk: null,
       throughputMbps: 0,
     }));
+
+    this.signaling = new DualSignalingClient(manifest.sessionId, 'sender', {
+      onChannelChange: (ch) => this.callbacks.onSignalingChange?.(ch),
+      onJson: (msg) => this.handleSignalingMessage(msg),
+      onError: (m) => this.callbacks.onError(m),
+    });
   }
 
   public start(): void {
-    this.callbacks.onStatus('waiting-peer', 'Waiting for recipient on signaling channel');
-    this.ws = new WebSocket(buildSignalingUrl());
+    this.callbacks.onStatus('waiting-peer', 'Waiting for recipient to open link or scan QR');
+    this.signaling.connect();
+  }
 
-    this.ws.onopen = () => {
-      this.ws?.send(
-        JSON.stringify({
-          type: 'join',
-          sessionId: this.manifest.sessionId,
-          role: 'sender',
-        })
-      );
-    };
-
-    this.ws.onmessage = async (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === 'receiver-joined') {
-          this.activeTargetClientId = msg.clientId;
-          await this.initiatePeerConnection(msg.clientId);
-        } else if (msg.type === 'answer' && this.pc) {
-          await this.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-        } else if (msg.type === 'ice-candidate' && this.pc && msg.candidate) {
-          await this.pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-        } else if (msg.type === 'receiver-left') {
-          this.callbacks.onStatus('waiting-peer', 'Recipient disconnected; ready to resume on reconnect');
+  private async handleSignalingMessage(msg: Record<string, unknown>): Promise<void> {
+    try {
+      if (msg.type === 'receiver-joined' && typeof msg.clientId === 'string') {
+        this.activeTargetClientId = msg.clientId;
+        await this.initiatePeerConnection(msg.clientId);
+      } else if (msg.type === 'answer' && this.pc && msg.sdp) {
+        await this.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp as RTCSessionDescriptionInit));
+        await this.flushIceCandidates();
+      } else if (msg.type === 'ice-candidate' && msg.candidate) {
+        const cand = msg.candidate as RTCIceCandidateInit;
+        if (this.pc && this.pc.remoteDescription) {
+          await this.pc.addIceCandidate(new RTCIceCandidate(cand));
+        } else {
+          this.pendingIceCandidates.push(cand);
         }
-      } catch (err) {
-        this.callbacks.onError(err instanceof Error ? err.message : 'Signaling error');
+      } else if (msg.type === 'relay-control' && msg.payload) {
+        this.handleControlPayload(msg.payload as Record<string, unknown>);
+      } else if (msg.type === 'receiver-left') {
+        this.clearWatchdog();
+        this.callbacks.onStatus('waiting-peer', 'Recipient disconnected; ready to resume on reconnect');
+      } else if (msg.type === 'error') {
+        this.callbacks.onError(String(msg.message || 'Signaling error.'));
       }
-    };
+    } catch (err) {
+      this.callbacks.onError(err instanceof Error ? err.message : 'Signaling error');
+    }
+  }
 
-    this.ws.onerror = () => {
-      this.callbacks.onError('WebSocket signaling connection failed.');
-    };
+  private async flushIceCandidates(): Promise<void> {
+    if (!this.pc) return;
+    while (this.pendingIceCandidates.length > 0) {
+      const candidate = this.pendingIceCandidates.shift();
+      if (candidate) {
+        await this.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+      }
+    }
+  }
+
+  private clearWatchdog(): void {
+    if (this.connectWatchdog) {
+      clearTimeout(this.connectWatchdog);
+      this.connectWatchdog = null;
+    }
   }
 
   private async initiatePeerConnection(targetClientId: string): Promise<void> {
     this.cleanupPeer();
-    this.callbacks.onStatus('connecting', 'Establishing direct WebRTC peer tunnel');
+    this.transport = 'webrtc';
+    this.callbacks.onTransportChange?.('webrtc');
+    this.pendingIceCandidates = [];
+    this.callbacks.onStatus('connecting', 'Recipient joined — negotiating direct WebRTC tunnel');
+
+    this.clearWatchdog();
+    this.connectWatchdog = setTimeout(() => {
+      if (!this.cancelled && this.transport === 'webrtc' && this.controlChannel?.readyState !== 'open') {
+        this.switchToRelay('Direct P2P blocked by NAT — switched to encrypted relay tunnel');
+      }
+    }, WEBRTC_CONNECT_TIMEOUT_MS);
 
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     this.pc = pc;
 
     pc.onicecandidate = (e) => {
-      if (e.candidate && this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(
-          JSON.stringify({
-            type: 'ice-candidate',
-            targetClientId,
-            candidate: e.candidate,
-          })
-        );
+      if (e.candidate) {
+        this.signaling.sendJson({
+          type: 'ice-candidate',
+          targetClientId,
+          candidate: e.candidate.toJSON(),
+        });
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') {
+        this.clearWatchdog();
+        if (this.transport === 'webrtc' && !this.cancelled) {
+          this.switchToRelay('Direct P2P ICE failed — switched to encrypted relay tunnel');
+        }
       }
     };
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      if (pc.connectionState === 'failed' && this.transport === 'webrtc' && !this.cancelled) {
+        this.clearWatchdog();
+        this.switchToRelay('Peer connection failed — switched to encrypted relay tunnel');
+      } else if (pc.connectionState === 'disconnected' && this.transport === 'webrtc') {
         this.callbacks.onStatus('paused', 'Peer link interrupted — awaiting reconnect');
       }
     };
 
-    // Control DataChannel
     const ctrl = pc.createDataChannel('aetheris-control', { ordered: true });
     this.controlChannel = ctrl;
     ctrl.onopen = () => {
-      ctrl.send(JSON.stringify({ type: 'manifest', manifest: this.manifest }));
+      this.clearWatchdog();
+      if (this.transport === 'webrtc') {
+        ctrl.send(JSON.stringify({ type: 'manifest', manifest: this.manifest }));
+      }
     };
     ctrl.onmessage = (e) => {
-      this.handleControlMessage(String(e.data));
+      this.handleControlPayload(JSON.parse(String(e.data)));
     };
 
-    // Parallel Data Lanes
     this.dataLanes = [];
     for (let i = 0; i < this.manifest.parallelLanes; i++) {
-      const dc = pc.createDataChannel(`aetheris-lane-${i}`, { ordered: false });
+      const dc = pc.createDataChannel(`aetheris-lane-${i}`, { ordered: true });
       dc.binaryType = 'arraybuffer';
-      dc.bufferedAmountLowThreshold = 512 * 1024;
+      dc.bufferedAmountLowThreshold = 256 * 1024;
       this.dataLanes.push(dc);
     }
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    this.ws?.send(
-      JSON.stringify({
-        type: 'offer',
-        targetClientId,
-        sdp: offer,
-      })
-    );
+    this.signaling.sendJson({
+      type: 'offer',
+      targetClientId,
+      sdp: offer,
+    });
   }
 
-  private handleControlMessage(raw: string): void {
+  public forceRelayFallback(): void {
+    if (this.cancelled) return;
+    this.clearWatchdog();
+    this.switchToRelay('Switched to encrypted background relay tunnel');
+  }
+
+  private switchToRelay(reason: string): void {
+    if (this.cancelled) return;
+    const nextTransport: ActiveTransport = this.signaling.isWsOpen ? 'ws-relay' : 'http-relay';
+    if (this.transport === nextTransport) return;
+
+    this.transport = nextTransport;
+    this.cleanupPeer();
+    this.callbacks.onTransportChange?.(nextTransport);
+    this.callbacks.onStatus('connecting', reason);
+
+    this.signaling.sendJson({
+      type: 'relay-control',
+      targetClientId: this.activeTargetClientId,
+      payload: { type: 'manifest', manifest: this.manifest, relayTransport: nextTransport },
+    });
+  }
+
+  private sendControl(payload: unknown): void {
+    if (this.transport === 'webrtc' && this.controlChannel?.readyState === 'open') {
+      this.controlChannel.send(JSON.stringify(payload));
+    } else {
+      this.signaling.sendJson({
+        type: 'relay-control',
+        targetClientId: this.activeTargetClientId,
+        payload,
+      });
+    }
+  }
+
+  private handleControlPayload(msg: Record<string, unknown>): void {
     try {
-      const msg = JSON.parse(raw);
       if (msg.type === 'resume-bitmap') {
-        const receivedSet = new Set<number>(Array.isArray(msg.receivedIndices) ? msg.receivedIndices : []);
+        const receivedSet = new Set<number>(
+          Array.isArray(msg.receivedIndices) ? (msg.receivedIndices as number[]) : []
+        );
         this.pendingQueue = [];
         this.sentChunkSet.clear();
         this.ackedCount = receivedSet.size;
@@ -229,7 +577,7 @@ export class P2PSenderEngine {
         }
 
         if (this.pendingQueue.length === 0) {
-          this.controlChannel?.send(JSON.stringify({ type: 'transfer-complete' }));
+          this.sendControl({ type: 'transfer-complete' });
           this.callbacks.onStatus('completed', 'All chunks already verified on peer');
           this.callbacks.onComplete?.({ verified: true });
           return;
@@ -237,18 +585,29 @@ export class P2PSenderEngine {
 
         this.startTime = performance.now();
         this.paused = false;
-        this.callbacks.onStatus('transferring', `Streaming ${this.manifest.parallelLanes} parallel lanes`);
+        const label =
+          this.transport === 'webrtc'
+            ? `Streaming direct over ${this.manifest.parallelLanes} parallel WebRTC lanes`
+            : this.transport === 'ws-relay'
+              ? 'Streaming over encrypted WebSocket relay tunnel'
+              : 'Streaming in background worker over encrypted HTTPS relay';
+        this.callbacks.onStatus('transferring', label);
+        void acquireWakeLock().then((wl) => {
+          this.wakeLock = wl;
+        });
         void this.pumpLanes();
       } else if (msg.type === 'chunk-ack') {
         this.ackedCount = Math.max(this.ackedCount, Number(msg.verifiedCount || 0));
         this.emitProgress();
       } else if (msg.type === 'chunk-nack' && Number.isInteger(msg.chunkIndex)) {
         this.retriedCount += 1;
-        this.pendingQueue.unshift(msg.chunkIndex);
+        this.pendingQueue.unshift(Number(msg.chunkIndex));
         void this.pumpLanes();
       } else if (msg.type === 'receiver-verified') {
         this.ackedCount = this.manifest.totalChunks;
         this.emitProgress();
+        void this.wakeLock?.release();
+        this.wakeLock = null;
         this.callbacks.onStatus('completed', 'Peer verified lossless file integrity');
         this.callbacks.onComplete?.({ verified: Boolean(msg.verified) });
       }
@@ -262,42 +621,138 @@ export class P2PSenderEngine {
     this.pumpActive = true;
 
     try {
-      const workers = this.dataLanes.map((dc, laneIdx) => this.runLaneWorker(dc, laneIdx));
-      await Promise.all(workers);
+      if (this.transport === 'webrtc') {
+        const workers = this.dataLanes.map((dc, laneIdx) => this.runWebRtcLaneWorker(dc, laneIdx));
+        await Promise.all(workers);
+      } else if (this.transport === 'ws-relay') {
+        const ok = await this.runWsRelayWorker();
+        if (!ok && !this.paused && !this.cancelled && this.pendingQueue.length > 0) {
+          this.transport = 'http-relay';
+          this.callbacks.onTransportChange?.('http-relay');
+          this.callbacks.onStatus(
+            'transferring',
+            'Continuing in background worker over encrypted HTTPS relay'
+          );
+          await this.runHttpWorkerRelay();
+        }
+      } else {
+        await this.runHttpWorkerRelay();
+      }
 
       if (!this.paused && !this.cancelled && this.pendingQueue.length === 0) {
-        if (this.controlChannel?.readyState === 'open') {
-          this.controlChannel.send(JSON.stringify({ type: 'transfer-complete' }));
-        }
+        this.sendControl({ type: 'transfer-complete' });
         this.callbacks.onStatus('verifying', 'Waiting for peer final integrity confirmation');
+      }
+    } catch (err) {
+      if (!this.cancelled && !this.paused) {
+        this.callbacks.onError(err instanceof Error ? err.message : 'Transfer stream error.');
       }
     } finally {
       this.pumpActive = false;
     }
   }
 
-  private async runLaneWorker(dc: RTCDataChannel, laneIdx: number): Promise<void> {
-    if (dc.readyState !== 'open') {
-      await new Promise<void>((resolve) => {
-        const onOpen = () => {
-          dc.removeEventListener('open', onOpen);
-          resolve();
-        };
-        dc.addEventListener('open', onOpen);
-        setTimeout(resolve, 3000);
-      });
-    }
+  private async waitForChannelOpen(dc: RTCDataChannel): Promise<boolean> {
+    if (dc.readyState === 'open') return true;
+    if (dc.readyState === 'closed' || dc.readyState === 'closing') return false;
+    return new Promise<boolean>((resolve) => {
+      const timeout = setTimeout(() => {
+        cleanup();
+        resolve(dc.readyState === 'open');
+      }, WEBRTC_CONNECT_TIMEOUT_MS);
+      const onOpen = () => {
+        cleanup();
+        resolve(true);
+      };
+      const onClose = () => {
+        cleanup();
+        resolve(false);
+      };
+      const cleanup = () => {
+        clearTimeout(timeout);
+        dc.removeEventListener('open', onOpen);
+        dc.removeEventListener('close', onClose);
+      };
+      dc.addEventListener('open', onOpen);
+      dc.addEventListener('close', onClose);
+    });
+  }
+
+  private async runWebRtcLaneWorker(dc: RTCDataChannel, laneIdx: number): Promise<void> {
+    const isOpen = await this.waitForChannelOpen(dc);
+    if (!isOpen) return;
 
     while (!this.paused && !this.cancelled && this.pendingQueue.length > 0 && dc.readyState === 'open') {
-      if (dc.bufferedAmount > HIGH_WATER_MARK) {
-        await new Promise<void>((resolve) => {
-          const handler = () => {
-            dc.removeEventListener('bufferedamountlow', handler);
-            resolve();
-          };
-          dc.addEventListener('bufferedamountlow', handler);
-          setTimeout(resolve, 80);
-        });
+      const chunkIndex = this.pendingQueue.shift();
+      if (chunkIndex === undefined) break;
+
+      const start = chunkIndex * this.manifest.chunkSize;
+      const end = Math.min(this.file.size, start + this.manifest.chunkSize);
+      const plainBuf = await this.file.slice(start, end).arrayBuffer();
+      const plainHash = new Uint8Array(await crypto.subtle.digest('SHA-256', plainBuf));
+
+      let wirePayload = plainBuf;
+      let isEncrypted = false;
+      if (this.manifest.encrypted && this.encryptionKey && this.ivPrefix) {
+        wirePayload = await encryptChunk(this.encryptionKey, this.ivPrefix, chunkIndex, plainBuf);
+        isEncrypted = true;
+      }
+
+      const wireBytes = new Uint8Array(wirePayload);
+      const sliceCount = Math.max(1, Math.ceil(wireBytes.byteLength / WEBRTC_SLICE_BYTES));
+
+      for (let s = 0; s < sliceCount; s++) {
+        if (this.paused || this.cancelled || dc.readyState !== 'open') {
+          this.pendingQueue.unshift(chunkIndex);
+          return;
+        }
+
+        if (dc.bufferedAmount > WEBRTC_HIGH_WATER_MARK) {
+          await new Promise<void>((resolve) => {
+            const handler = () => {
+              dc.removeEventListener('bufferedamountlow', handler);
+              resolve();
+            };
+            dc.addEventListener('bufferedamountlow', handler);
+            setTimeout(resolve, 40);
+          });
+        }
+
+        const sliceStart = s * WEBRTC_SLICE_BYTES;
+        const sliceEnd = Math.min(wireBytes.byteLength, sliceStart + WEBRTC_SLICE_BYTES);
+        const frame = encodeSliceFrame(
+          chunkIndex,
+          s,
+          sliceCount,
+          plainHash,
+          isEncrypted,
+          wireBytes.subarray(sliceStart, sliceEnd)
+        );
+        dc.send(frame);
+      }
+
+      this.sentChunkSet.add(chunkIndex);
+      this.bytesSent += plainBuf.byteLength;
+      const metric = this.laneMetrics[laneIdx];
+      metric.bytesTransferred += plainBuf.byteLength;
+      metric.activeChunk = chunkIndex;
+      const totalElapsed = Math.max(0.05, (performance.now() - this.startTime) / 1000);
+      metric.throughputMbps = (metric.bytesTransferred * 8) / (totalElapsed * 1_000_000);
+      this.emitProgress();
+    }
+
+    this.laneMetrics[laneIdx].activeChunk = null;
+  }
+
+  private async runWsRelayWorker(): Promise<boolean> {
+    if (!this.signaling.isWsOpen) return false;
+
+    while (!this.paused && !this.cancelled && this.pendingQueue.length > 0) {
+      if (!this.signaling.isWsOpen) return false;
+
+      const ws = this.signaling.ws!;
+      if (ws.bufferedAmount > WS_HIGH_WATER_MARK) {
+        await yieldWithoutThrottle();
         continue;
       }
 
@@ -316,28 +771,92 @@ export class P2PSenderEngine {
         isEncrypted = true;
       }
 
-      const frame = encodeChunkFrame(chunkIndex, plainHash, isEncrypted, wirePayload);
-      const laneStart = performance.now();
-      dc.send(frame);
-      const laneElapsed = Math.max(0.001, (performance.now() - laneStart) / 1000);
+      const frame = encodeSliceFrame(
+        chunkIndex,
+        0,
+        1,
+        plainHash,
+        isEncrypted,
+        new Uint8Array(wirePayload)
+      );
+      if (!this.signaling.sendBinary(frame)) {
+        this.pendingQueue.unshift(chunkIndex);
+        return false;
+      }
 
       this.sentChunkSet.add(chunkIndex);
       this.bytesSent += plainBuf.byteLength;
-      const metric = this.laneMetrics[laneIdx];
-      metric.bytesTransferred += plainBuf.byteLength;
-      metric.activeChunk = chunkIndex;
-      const totalElapsed = Math.max(0.05, (performance.now() - this.startTime) / 1000);
-      metric.throughputMbps = (metric.bytesTransferred * 8) / (totalElapsed * 1_000_000);
-
-      // Avoid starving UI thread on ultra-fast local channels
-      if (laneElapsed < 0.002 && chunkIndex % 4 === 0) {
-        await new Promise((r) => setTimeout(r, 0));
+      const metric = this.laneMetrics[0];
+      if (metric) {
+        metric.bytesTransferred += plainBuf.byteLength;
+        metric.activeChunk = chunkIndex;
+        const totalElapsed = Math.max(0.05, (performance.now() - this.startTime) / 1000);
+        metric.throughputMbps = (metric.bytesTransferred * 8) / (totalElapsed * 1_000_000);
       }
-
       this.emitProgress();
+      await yieldWithoutThrottle();
     }
 
-    this.laneMetrics[laneIdx].activeChunk = null;
+    return true;
+  }
+
+  private async runHttpWorkerRelay(): Promise<void> {
+    if (this.pendingQueue.length === 0) return;
+
+    await new Promise<void>((resolve, reject) => {
+      this.worker?.terminate();
+      const worker = new Worker(new URL('../workers/transferWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      this.worker = worker;
+
+      const pendingSnapshot = [...this.pendingQueue];
+      worker.onmessage = (event: MessageEvent) => {
+        const msg = event.data;
+        if (!msg) return;
+        if (msg.type === 'relay-chunk-sent') {
+          const idx = this.pendingQueue.indexOf(msg.chunkIndex);
+          if (idx !== -1) this.pendingQueue.splice(idx, 1);
+          this.sentChunkSet.add(msg.chunkIndex);
+          this.bytesSent += Number(msg.plainBytes || 0);
+          const metric = this.laneMetrics[0];
+          if (metric) {
+            metric.bytesTransferred += Number(msg.plainBytes || 0);
+            metric.activeChunk = msg.chunkIndex;
+            const totalElapsed = Math.max(0.05, (performance.now() - this.startTime) / 1000);
+            metric.throughputMbps = (metric.bytesTransferred * 8) / (totalElapsed * 1_000_000);
+          }
+          this.emitProgress();
+        } else if (msg.type === 'http-relay-send-done') {
+          worker.terminate();
+          this.worker = null;
+          resolve();
+        } else if (msg.type === 'error') {
+          worker.terminate();
+          this.worker = null;
+          reject(new Error(msg.message || 'HTTP relay worker failed.'));
+        }
+      };
+
+      worker.onerror = (err) => {
+        worker.terminate();
+        this.worker = null;
+        reject(new Error(err.message || 'HTTP relay worker crashed.'));
+      };
+
+      worker.postMessage({
+        type: 'http-relay-send',
+        sessionId: this.manifest.sessionId,
+        file: this.file,
+        chunkSize: this.manifest.chunkSize,
+        pendingChunks: pendingSnapshot,
+        parallelLanes: this.manifest.parallelLanes,
+        encrypted: this.manifest.encrypted,
+        exportedKey: this.exportedKeyBase64,
+        ivBase: this.manifest.ivBase,
+        targetClientId: this.activeTargetClientId,
+      });
+    });
   }
 
   private emitProgress(): void {
@@ -362,13 +881,16 @@ export class P2PSenderEngine {
 
   public pause(): void {
     this.paused = true;
+    this.worker?.postMessage({ type: 'abort' });
+    this.worker?.terminate();
+    this.worker = null;
     this.callbacks.onStatus('paused', 'Transfer paused (chunk state preserved)');
   }
 
   public resume(): void {
     if (!this.paused) return;
     this.paused = false;
-    this.callbacks.onStatus('transferring', `Resuming ${this.manifest.parallelLanes} parallel lanes`);
+    this.callbacks.onStatus('transferring', 'Resuming transfer lanes');
     void this.pumpLanes();
   }
 
@@ -383,20 +905,34 @@ export class P2PSenderEngine {
 
   public destroy(): void {
     this.cancelled = true;
+    this.clearWatchdog();
+    this.worker?.postMessage({ type: 'abort' });
+    this.worker?.terminate();
+    this.worker = null;
+    void this.wakeLock?.release();
+    this.wakeLock = null;
     this.cleanupPeer();
-    this.ws?.close();
-    this.ws = null;
-    void this.activeTargetClientId;
+    this.signaling.close();
   }
 }
 
+interface PendingChunkAssembly {
+  sliceCount: number;
+  slices: Map<number, Uint8Array>;
+  expectedHash: Uint8Array;
+  encrypted: boolean;
+}
+
 export class P2PReceiverEngine {
-  private ws: WebSocket | null = null;
+  private signaling: DualSignalingClient;
   private pc: RTCPeerConnection | null = null;
   private controlChannel: RTCDataChannel | null = null;
+  private pendingIceCandidates: RTCIceCandidateInit[] = [];
+  private transport: ActiveTransport = 'webrtc';
   private manifest: FileManifest | null = null;
   private decryptionKey: CryptoKey | null = null;
   private ivPrefix: Uint8Array | null = null;
+  private pendingSlices = new Map<number, PendingChunkAssembly>();
   private verifiedSet = new Set<number>();
   private bytesReceived = 0;
   private retriedCount = 0;
@@ -405,12 +941,24 @@ export class P2PReceiverEngine {
   private cancelled = false;
   private senderCompletedSignal = false;
   private finalizing = false;
+  private senderClientId: string | null = null;
+  private worker: Worker | null = null;
+  private httpFetchQueue: number[] = [];
+  private httpFetching = false;
+  private wakeLock: { release: () => Promise<void> } | null = null;
 
   constructor(
     private sessionId: string,
     private keyBase64Url: string | null,
     private callbacks: EngineCallbacks
-  ) {}
+  ) {
+    this.signaling = new DualSignalingClient(sessionId, 'receiver', {
+      onChannelChange: (ch) => this.callbacks.onSignalingChange?.(ch),
+      onJson: (msg) => this.handleSignalingMessage(msg),
+      onBinary: (buf) => this.handleWsBinary(buf),
+      onError: (m) => this.callbacks.onError(m),
+    });
+  }
 
   public async start(): Promise<void> {
     if (this.keyBase64Url) {
@@ -423,55 +971,85 @@ export class P2PReceiverEngine {
       this.callbacks.onManifest?.(savedManifest);
     }
 
-    this.callbacks.onStatus('connecting', 'Joining WebRTC signaling channel');
-    this.ws = new WebSocket(buildSignalingUrl());
+    this.callbacks.onStatus('connecting', 'Joining transfer room');
+    this.signaling.connect();
+  }
 
-    this.ws.onopen = () => {
-      this.ws?.send(
-        JSON.stringify({
-          type: 'join',
-          sessionId: this.sessionId,
-          role: 'receiver',
-        })
-      );
-    };
+  private async handleWsBinary(buf: ArrayBuffer): Promise<void> {
+    if (this.transport !== 'ws-relay') {
+      this.transport = 'ws-relay';
+      this.callbacks.onTransportChange?.('ws-relay');
+    }
+    await this.handleSliceFrame(0, buf);
+  }
 
-    this.ws.onmessage = async (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === 'joined' && !msg.senderOnline) {
-          this.callbacks.onStatus('waiting-peer', 'Waiting for sender to come online');
-        } else if (msg.type === 'offer') {
-          await this.handleOffer(msg.sdp, msg.fromClientId);
-        } else if (msg.type === 'ice-candidate' && this.pc && msg.candidate) {
-          await this.pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-        } else if (msg.type === 'sender-offline') {
-          this.callbacks.onStatus('paused', 'Sender went offline — saved chunks retained for resume');
+  private async handleSignalingMessage(msg: Record<string, unknown>): Promise<void> {
+    try {
+      if (msg.type === 'joined' && !msg.senderOnline) {
+        this.callbacks.onStatus('waiting-peer', 'Waiting for sending device to come online');
+      } else if (msg.type === 'sender-online') {
+        this.callbacks.onStatus('connecting', 'Sender online — establishing transfer tunnel');
+      } else if (msg.type === 'offer' && msg.sdp && typeof msg.fromClientId === 'string') {
+        this.senderClientId = msg.fromClientId;
+        await this.handleOffer(msg.sdp as RTCSessionDescriptionInit, msg.fromClientId);
+      } else if (msg.type === 'ice-candidate' && msg.candidate) {
+        const cand = msg.candidate as RTCIceCandidateInit;
+        if (this.pc && this.pc.remoteDescription) {
+          await this.pc.addIceCandidate(new RTCIceCandidate(cand));
+        } else {
+          this.pendingIceCandidates.push(cand);
         }
-      } catch (err) {
-        this.callbacks.onError(err instanceof Error ? err.message : 'Receiver signaling error');
+      } else if (msg.type === 'relay-control' && msg.payload) {
+        const payload = msg.payload as Record<string, unknown>;
+        const nextT: ActiveTransport =
+          payload.relayTransport === 'http-relay'
+            ? 'http-relay'
+            : this.signaling.isWsOpen
+              ? 'ws-relay'
+              : 'http-relay';
+        this.transport = nextT;
+        this.callbacks.onTransportChange?.(nextT);
+        if (typeof msg.fromClientId === 'string') {
+          this.senderClientId = msg.fromClientId;
+        }
+        await this.handleControlPayload(payload);
+      } else if (msg.type === 'relay-chunk-ready' && Number.isInteger(msg.chunkIndex)) {
+        if (this.transport !== 'http-relay') {
+          this.transport = 'http-relay';
+          this.callbacks.onTransportChange?.('http-relay');
+        }
+        const idx = Number(msg.chunkIndex);
+        if (!this.verifiedSet.has(idx) && !this.httpFetchQueue.includes(idx)) {
+          this.httpFetchQueue.push(idx);
+          void this.drainHttpFetchQueue();
+        }
+      } else if (msg.type === 'sender-offline') {
+        this.callbacks.onStatus('paused', 'Sender went offline — saved chunks retained for resume');
+      } else if (msg.type === 'error') {
+        this.callbacks.onError(String(msg.message || 'Signaling error.'));
       }
-    };
-
-    this.ws.onerror = () => {
-      this.callbacks.onError('Failed to reach WebSocket signaling server.');
-    };
+    } catch (err) {
+      this.callbacks.onError(err instanceof Error ? err.message : 'Receiver signaling error');
+    }
   }
 
   private async handleOffer(sdp: RTCSessionDescriptionInit, senderClientId: string): Promise<void> {
     this.pc?.close();
+    this.pendingIceCandidates = [];
+    this.transport = 'webrtc';
+    this.callbacks.onTransportChange?.('webrtc');
+    this.callbacks.onStatus('connecting', 'Negotiating direct WebRTC peer connection');
+
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     this.pc = pc;
 
     pc.onicecandidate = (e) => {
-      if (e.candidate && this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(
-          JSON.stringify({
-            type: 'ice-candidate',
-            targetClientId: senderClientId,
-            candidate: e.candidate,
-          })
-        );
+      if (e.candidate) {
+        this.signaling.sendJson({
+          type: 'ice-candidate',
+          targetClientId: senderClientId,
+          candidate: e.candidate.toJSON(),
+        });
       }
     };
 
@@ -479,29 +1057,45 @@ export class P2PReceiverEngine {
       const dc = event.channel;
       if (dc.label === 'aetheris-control') {
         this.controlChannel = dc;
-        dc.onmessage = (e) => void this.handleControlMessage(String(e.data));
+        dc.onmessage = (e) => void this.handleControlPayload(JSON.parse(String(e.data)));
       } else if (dc.label.startsWith('aetheris-lane-')) {
         const laneId = Number(dc.label.replace('aetheris-lane-', '')) || 0;
         dc.binaryType = 'arraybuffer';
-        dc.onmessage = (e) => void this.handleChunkFrame(laneId, e.data as ArrayBuffer);
+        dc.onmessage = (e) => void this.handleSliceFrame(laneId, e.data as ArrayBuffer);
       }
     };
 
     await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    while (this.pendingIceCandidates.length > 0) {
+      const candidate = this.pendingIceCandidates.shift();
+      if (candidate) {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+      }
+    }
+
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    this.ws?.send(
-      JSON.stringify({
-        type: 'answer',
-        targetClientId: senderClientId,
-        sdp: answer,
-      })
-    );
+    this.signaling.sendJson({
+      type: 'answer',
+      targetClientId: senderClientId,
+      sdp: answer,
+    });
   }
 
-  private async handleControlMessage(raw: string): Promise<void> {
+  private sendControl(payload: unknown): void {
+    if (this.transport === 'webrtc' && this.controlChannel?.readyState === 'open') {
+      this.controlChannel.send(JSON.stringify(payload));
+    } else {
+      this.signaling.sendJson({
+        type: 'relay-control',
+        targetClientId: this.senderClientId,
+        payload,
+      });
+    }
+  }
+
+  private async handleControlPayload(msg: Record<string, unknown>): Promise<void> {
     try {
-      const msg = JSON.parse(raw);
       if (msg.type === 'manifest' && msg.manifest) {
         const manifest = msg.manifest as FileManifest;
         this.manifest = manifest;
@@ -520,13 +1114,21 @@ export class P2PReceiverEngine {
         this.bytesReceived = Math.min(manifest.fileSize, alreadyReceived.length * manifest.chunkSize);
         this.startTime = performance.now();
 
-        this.callbacks.onStatus('transferring', `Receiving over ${manifest.parallelLanes} parallel WebRTC lanes`);
-        this.controlChannel?.send(
-          JSON.stringify({
-            type: 'resume-bitmap',
-            receivedIndices: alreadyReceived,
-          })
-        );
+        const statusDetail =
+          this.transport === 'webrtc'
+            ? `Receiving direct over ${manifest.parallelLanes} parallel WebRTC lanes`
+            : this.transport === 'ws-relay'
+              ? 'Receiving over encrypted WebSocket relay tunnel'
+              : 'Receiving in background worker over encrypted HTTPS relay';
+        this.callbacks.onStatus('transferring', statusDetail);
+        void acquireWakeLock().then((wl) => {
+          this.wakeLock = wl;
+        });
+
+        this.sendControl({
+          type: 'resume-bitmap',
+          receivedIndices: alreadyReceived,
+        });
       } else if (msg.type === 'transfer-complete') {
         this.senderCompletedSignal = true;
         await this.tryFinalize();
@@ -536,12 +1138,119 @@ export class P2PReceiverEngine {
     }
   }
 
-  private async handleChunkFrame(laneId: number, frame: ArrayBuffer): Promise<void> {
-    if (this.cancelled || !this.manifest) return;
-    const decoded = decodeChunkFrame(frame);
-    let plainBuf = decoded.payload;
+  private ensureWorker(): Worker {
+    if (!this.worker) {
+      this.worker = new Worker(new URL('../workers/transferWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+    }
+    return this.worker;
+  }
 
-    if (decoded.encrypted) {
+  private async drainHttpFetchQueue(): Promise<void> {
+    if (this.httpFetching || this.cancelled || !this.manifest) return;
+    this.httpFetching = true;
+
+    try {
+      const worker = this.ensureWorker();
+      while (this.httpFetchQueue.length > 0 && !this.cancelled && this.manifest) {
+        const chunkIndex = this.httpFetchQueue.shift()!;
+        if (this.verifiedSet.has(chunkIndex)) continue;
+
+        await new Promise<void>((resolve) => {
+          const onMsg = (event: MessageEvent) => {
+            const m = event.data;
+            if (!m) return;
+            if (m.type === 'relay-chunk-received' && m.chunkIndex === chunkIndex) {
+              worker.removeEventListener('message', onMsg);
+              if (!this.verifiedSet.has(chunkIndex)) {
+                this.verifiedSet.add(chunkIndex);
+                this.bytesReceived += Number(m.plainBytes || 0);
+              }
+              this.laneBytes.set(0, (this.laneBytes.get(0) || 0) + Number(m.plainBytes || 0));
+              if (
+                this.verifiedSet.size % 4 === 0 ||
+                this.verifiedSet.size === this.manifest!.totalChunks
+              ) {
+                this.sendControl({ type: 'chunk-ack', verifiedCount: this.verifiedSet.size });
+              }
+              this.emitProgress();
+              resolve();
+            } else if (m.type === 'relay-chunk-nack' && m.chunkIndex === chunkIndex) {
+              worker.removeEventListener('message', onMsg);
+              this.retriedCount += 1;
+              this.sendControl({ type: 'chunk-nack', chunkIndex });
+              resolve();
+            } else if (m.type === 'error') {
+              worker.removeEventListener('message', onMsg);
+              this.retriedCount += 1;
+              this.sendControl({ type: 'chunk-nack', chunkIndex });
+              resolve();
+            }
+          };
+          worker.addEventListener('message', onMsg);
+          worker.postMessage({
+            type: 'http-relay-fetch',
+            sessionId: this.manifest!.sessionId,
+            chunkIndex,
+            encrypted: this.manifest!.encrypted,
+            exportedKey: this.keyBase64Url,
+            ivBase: this.manifest!.ivBase,
+          });
+        });
+
+        if (this.verifiedSet.size === this.manifest.totalChunks || this.senderCompletedSignal) {
+          await this.tryFinalize();
+        }
+      }
+    } finally {
+      this.httpFetching = false;
+    }
+  }
+
+  private async handleSliceFrame(laneId: number, frame: ArrayBuffer): Promise<void> {
+    if (this.cancelled || !this.manifest) return;
+    const decoded = decodeSliceFrame(frame);
+
+    let assembly = this.pendingSlices.get(decoded.chunkIndex);
+    if (!assembly) {
+      assembly = {
+        sliceCount: decoded.sliceCount,
+        slices: new Map(),
+        expectedHash: decoded.expectedHash,
+        encrypted: decoded.encrypted,
+      };
+      this.pendingSlices.set(decoded.chunkIndex, assembly);
+    }
+    assembly.slices.set(decoded.sliceIndex, decoded.payload);
+
+    if (assembly.slices.size < assembly.sliceCount) {
+      return;
+    }
+
+    this.pendingSlices.delete(decoded.chunkIndex);
+
+    let totalLen = 0;
+    for (let s = 0; s < assembly.sliceCount; s++) {
+      const part = assembly.slices.get(s);
+      if (!part) {
+        this.retriedCount += 1;
+        this.sendControl({ type: 'chunk-nack', chunkIndex: decoded.chunkIndex });
+        return;
+      }
+      totalLen += part.byteLength;
+    }
+
+    const combined = new Uint8Array(totalLen);
+    let offset = 0;
+    for (let s = 0; s < assembly.sliceCount; s++) {
+      const part = assembly.slices.get(s)!;
+      combined.set(part, offset);
+      offset += part.byteLength;
+    }
+
+    let plainBuf: ArrayBuffer = combined.buffer;
+    if (assembly.encrypted) {
       if (!this.decryptionKey || !this.ivPrefix) {
         this.callbacks.onError('Encrypted chunk arrived without valid E2EE key.');
         return;
@@ -551,19 +1260,19 @@ export class P2PReceiverEngine {
           this.decryptionKey,
           this.ivPrefix,
           decoded.chunkIndex,
-          decoded.payload
+          combined.buffer
         );
       } catch {
         this.retriedCount += 1;
-        this.controlChannel?.send(JSON.stringify({ type: 'chunk-nack', chunkIndex: decoded.chunkIndex }));
+        this.sendControl({ type: 'chunk-nack', chunkIndex: decoded.chunkIndex });
         return;
       }
     }
 
     const actualHash = new Uint8Array(await crypto.subtle.digest('SHA-256', plainBuf));
-    if (!bytesEqual(actualHash, decoded.expectedHash)) {
+    if (!bytesEqual(actualHash, assembly.expectedHash)) {
       this.retriedCount += 1;
-      this.controlChannel?.send(JSON.stringify({ type: 'chunk-nack', chunkIndex: decoded.chunkIndex }));
+      this.sendControl({ type: 'chunk-nack', chunkIndex: decoded.chunkIndex });
       return;
     }
 
@@ -575,12 +1284,10 @@ export class P2PReceiverEngine {
     this.laneBytes.set(laneId, (this.laneBytes.get(laneId) || 0) + plainBuf.byteLength);
 
     if (this.verifiedSet.size % 4 === 0 || this.verifiedSet.size === this.manifest.totalChunks) {
-      this.controlChannel?.send(
-        JSON.stringify({
-          type: 'chunk-ack',
-          verifiedCount: this.verifiedSet.size,
-        })
-      );
+      this.sendControl({
+        type: 'chunk-ack',
+        verifiedCount: this.verifiedSet.size,
+      });
     }
 
     this.emitProgress();
@@ -601,7 +1308,9 @@ export class P2PReceiverEngine {
       this.manifest.mimeType
     );
 
-    this.controlChannel?.send(JSON.stringify({ type: 'receiver-verified', verified: true }));
+    this.sendControl({ type: 'receiver-verified', verified: true });
+    void this.wakeLock?.release();
+    this.wakeLock = null;
     this.callbacks.onStatus('completed', 'Transfer verified and ready to save');
     this.callbacks.onComplete?.({ blob, verified: true });
   }
@@ -649,8 +1358,13 @@ export class P2PReceiverEngine {
 
   public destroy(): void {
     this.cancelled = true;
+    this.worker?.postMessage({ type: 'abort' });
+    this.worker?.terminate();
+    this.worker = null;
+    void this.wakeLock?.release();
+    this.wakeLock = null;
     this.controlChannel?.close();
     this.pc?.close();
-    this.ws?.close();
+    this.signaling.close();
   }
 }
