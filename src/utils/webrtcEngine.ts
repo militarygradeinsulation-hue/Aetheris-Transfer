@@ -5,16 +5,16 @@ import {
   encryptChunk,
   importEncryptionKey,
 } from './crypto';
+import { getLibraryEntry, getManifest, saveManifest } from './idb';
 import {
-  assembleSessionBlob,
-  buildContiguousPrefixBlob,
-  getManifest,
-  getLibraryEntry,
+  ensureCapacity,
+  getCompletedFile,
+  getContiguousPrefix,
   getReceivedChunkIndices,
-  rememberCompletedFile,
+  openSavedFile,
+  rememberCompleted,
   saveChunk,
-  saveManifest,
-} from './idb';
+} from './chunkStore';
 import { AdaptiveCompressor, inflateChunk } from './compress';
 import {
   SIGNATURE_BATCH,
@@ -1251,6 +1251,12 @@ export class P2PReceiverEngine {
         this.callbacks.onManifest?.(manifest);
 
         const alreadyReceived = await getReceivedChunkIndices(manifest.sessionId);
+        try {
+          await ensureCapacity(Math.max(0, manifest.fileSize - alreadyReceived.length * manifest.chunkSize));
+        } catch (err) {
+          this.callbacks.onError(err instanceof Error ? err.message : 'Not enough storage.');
+          return;
+        }
         this.verifiedSet = new Set(alreadyReceived);
         this.bytesReceived = Math.min(manifest.fileSize, alreadyReceived.length * manifest.chunkSize);
         this.startTime = performance.now();
@@ -1319,6 +1325,9 @@ export class P2PReceiverEngine {
       const entry = await getLibraryEntry(manifest.fileName);
       if (entry && entry.sessionId !== manifest.sessionId && entry.fileSize > 0) {
         this.baseLabel = 'the copy saved in this browser';
+        if (entry.storage === 'opfs') {
+          return { kind: 'file', file: await openSavedFile(entry.sessionId) };
+        }
         return {
           kind: 'idb',
           sessionId: entry.sessionId,
@@ -1327,8 +1336,8 @@ export class P2PReceiverEngine {
           size: entry.fileSize,
         };
       }
-    } catch {
-      // Library unavailable: full download.
+    } catch (err) {
+      console.warn('[aetheris] saved copy unavailable:', err);
     }
     return null;
   }
@@ -1377,7 +1386,8 @@ export class P2PReceiverEngine {
         };
         w.postMessage(job);
       });
-    } catch {
+    } catch (err) {
+      console.warn('[aetheris] delta match failed, falling back to full download:', err);
       matches = []; // Fall back to a full download.
     } finally {
       this.deltaWorker = null;
@@ -1391,7 +1401,7 @@ export class P2PReceiverEngine {
       const len = Math.min(manifest.chunkSize, manifest.fileSize - idx * manifest.chunkSize);
       try {
         const data = await readBaseRange(base, offset, offset + len);
-        await saveChunk(manifest.sessionId, idx, data.buffer);
+        await saveChunk(manifest.sessionId, idx, manifest.chunkSize, data.buffer);
       } catch {
         continue; // This chunk will be downloaded instead.
       }
@@ -1441,6 +1451,15 @@ export class P2PReceiverEngine {
             if (!m) return;
             if (m.type === 'relay-chunk-received' && m.chunkIndex === chunkIndex) {
               worker.removeEventListener('message', onMsg);
+              void (async () => {
+              try {
+                await saveChunk(this.manifest!.sessionId, chunkIndex, this.manifest!.chunkSize, m.data as ArrayBuffer);
+              } catch {
+                this.retriedCount += 1;
+                this.sendControl({ type: 'chunk-nack', chunkIndex });
+                resolve();
+                return;
+              }
               if (!this.verifiedSet.has(chunkIndex)) {
                 this.verifiedSet.add(chunkIndex);
                 this.bytesReceived += Number(m.plainBytes || 0);
@@ -1454,6 +1473,7 @@ export class P2PReceiverEngine {
               }
               this.emitProgress();
               resolve();
+              })();
             } else if (m.type === 'relay-chunk-nack' && m.chunkIndex === chunkIndex) {
               worker.removeEventListener('message', onMsg);
               this.retriedCount += 1;
@@ -1565,12 +1585,14 @@ export class P2PReceiverEngine {
       return;
     }
 
-    await saveChunk(this.manifest.sessionId, decoded.chunkIndex, plainBuf);
+    // saveChunk transfers the buffer to the storage worker: read the length first.
+    const plainLen = plainBuf.byteLength;
+    await saveChunk(this.manifest.sessionId, decoded.chunkIndex, this.manifest.chunkSize, plainBuf);
     if (!this.verifiedSet.has(decoded.chunkIndex)) {
       this.verifiedSet.add(decoded.chunkIndex);
-      this.bytesReceived += plainBuf.byteLength;
+      this.bytesReceived += plainLen;
     }
-    this.laneBytes.set(laneId, (this.laneBytes.get(laneId) || 0) + plainBuf.byteLength);
+    this.laneBytes.set(laneId, (this.laneBytes.get(laneId) || 0) + plainLen);
 
     if (this.verifiedSet.size % 4 === 0 || this.verifiedSet.size === this.manifest.totalChunks) {
       this.sendControl({
@@ -1590,16 +1612,22 @@ export class P2PReceiverEngine {
     if (this.verifiedSet.size < this.manifest.totalChunks) return;
     this.finalizing = true;
 
-    this.callbacks.onStatus('verifying', 'Reassembling and verifying lossless file');
-    const blob = await assembleSessionBlob(
-      this.manifest.sessionId,
-      this.manifest.totalChunks,
-      this.manifest.mimeType
-    );
+    this.callbacks.onStatus('verifying', 'Finalizing file on disk');
+    const m = this.manifest;
+    let blob: Blob;
+    try {
+      blob = await getCompletedFile(m.sessionId, m.totalChunks, m.fileSize, m.mimeType, m.fileName);
+      if (blob.size !== m.fileSize) {
+        throw new Error(`Assembled size ${blob.size} does not match expected ${m.fileSize}.`);
+      }
+    } catch (err) {
+      this.finalizing = false;
+      this.callbacks.onError(err instanceof Error ? err.message : 'Failed to finalize file.');
+      return;
+    }
 
     // Keep this copy so the next version of the same file only downloads changes.
-    const m = this.manifest;
-    void rememberCompletedFile({
+    void rememberCompleted({
       fileName: m.fileName,
       sessionId: m.sessionId,
       fileSize: m.fileSize,
@@ -1618,7 +1646,12 @@ export class P2PReceiverEngine {
 
   public async getProgressivePreviewUrl(): Promise<{ url: string; contiguousChunks: number } | null> {
     if (!this.manifest) return null;
-    const prefix = await buildContiguousPrefixBlob(this.manifest.sessionId, this.manifest.mimeType);
+    const prefix = await getContiguousPrefix(
+      this.manifest.sessionId,
+      this.manifest.chunkSize,
+      this.manifest.fileSize,
+      this.manifest.mimeType
+    );
     if (!prefix) return null;
     return {
       url: URL.createObjectURL(prefix.blob),

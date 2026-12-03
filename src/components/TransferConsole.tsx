@@ -83,7 +83,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [dragActive, setDragActive] = useState(false);
   const [mode, setMode] = useState<TransferMode>('p2p');
   const [parallelLanes, setParallelLanes] = useState<number>(4);
-  const [chunkSize, setChunkSize] = useState<number>(2097152);
+  const [chosenChunkSize, setChunkSize] = useState<number>(2097152);
   const [e2eeEnabled, setE2eeEnabled] = useState<boolean>(true);
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
   const [burnAfterDownload, setBurnAfterDownload] = useState<boolean>(false);
@@ -280,6 +280,10 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     try {
       const sessionId = generateSessionId();
       const { digest } = await computeFileFingerprint(selectedFile);
+      // Huge files: grow the chunk (power of two, max 16 MB) so the count stays
+      // under 100k. The server caps a session at 200k chunks.
+      let chunkSize = chosenChunkSize;
+      while (selectedFile.size / chunkSize > 100_000 && chunkSize < 16 * 1024 * 1024) chunkSize *= 2;
       const totalChunks = Math.max(1, Math.ceil(selectedFile.size / chunkSize));
 
       let encKey: CryptoKey | null = null;
@@ -761,7 +765,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   </label>
                   <select
                     id="send-chunk"
-                    value={chunkSize}
+                    value={chosenChunkSize}
                     disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
                     onChange={(e) => setChunkSize(Number(e.target.value))}
                     className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
