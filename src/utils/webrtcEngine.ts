@@ -13,6 +13,7 @@ import {
   saveChunk,
   saveManifest,
 } from './idb';
+import { AdaptiveCompressor, inflateChunk } from './compress';
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -42,6 +43,7 @@ if (typeof window !== 'undefined') void getIceServers();
 // 52-byte binary frame header:
 // [0..3] chunkIndex, [4..7] sliceIndex, [8..11] sliceCount,
 // [12..15] slicePayloadLen, [16..47] plainSha256 (32B), [48..51] flags
+// flags: bit0 = AES-GCM encrypted, bit1 = deflate-raw compressed (applied before encryption)
 const HEADER_BYTES = 52;
 // Slice size adapts to the negotiated SCTP max message size (up to 256 KB).
 // Larger messages cut per-message overhead in the SCTP stack by ~8x vs 32 KB.
@@ -60,6 +62,7 @@ interface PreparedChunk {
   plainHash: Uint8Array;
   wireBytes: Uint8Array;
   encrypted: boolean;
+  compressed: boolean;
 }
 
 export type ActiveTransport = 'webrtc' | 'ws-relay' | 'http-relay';
@@ -95,7 +98,8 @@ function encodeSliceFrame(
   sliceCount: number,
   sha256Bytes: Uint8Array,
   encrypted: boolean,
-  slicePayload: Uint8Array
+  slicePayload: Uint8Array,
+  compressed = false
 ): ArrayBuffer {
   const frame = new ArrayBuffer(HEADER_BYTES + slicePayload.byteLength);
   const view = new DataView(frame);
@@ -105,7 +109,7 @@ function encodeSliceFrame(
   view.setUint32(12, slicePayload.byteLength, false);
   const outBytes = new Uint8Array(frame);
   outBytes.set(sha256Bytes.subarray(0, 32), 16);
-  view.setUint32(48, encrypted ? 1 : 0, false);
+  view.setUint32(48, (encrypted ? 1 : 0) | (compressed ? 2 : 0), false);
   outBytes.set(slicePayload, HEADER_BYTES);
   return frame;
 }
@@ -117,6 +121,7 @@ function decodeSliceFrame(frame: ArrayBuffer): {
   slicePayloadLen: number;
   expectedHash: Uint8Array;
   encrypted: boolean;
+  compressed: boolean;
   payload: Uint8Array;
 } {
   const view = new DataView(frame);
@@ -125,7 +130,9 @@ function decodeSliceFrame(frame: ArrayBuffer): {
   const sliceCount = view.getUint32(8, false);
   const slicePayloadLen = view.getUint32(12, false);
   const expectedHash = new Uint8Array(frame.slice(16, 48));
-  const encrypted = view.getUint32(48, false) === 1;
+  const flags = view.getUint32(48, false);
+  const encrypted = (flags & 1) !== 0;
+  const compressed = (flags & 2) !== 0;
   const payload = new Uint8Array(frame, HEADER_BYTES, slicePayloadLen);
   return {
     chunkIndex,
@@ -134,6 +141,7 @@ function decodeSliceFrame(frame: ArrayBuffer): {
     slicePayloadLen,
     expectedHash,
     encrypted,
+    compressed,
     payload,
   };
 }
@@ -402,6 +410,7 @@ export class P2PSenderEngine {
   private bytesSent = 0;
   private startTime = 0;
   private laneMetrics: LaneMetrics[] = [];
+  private compressor: AdaptiveCompressor;
   private activeTargetClientId: string | null = null;
   private pumpActive = false;
   private worker: Worker | null = null;
@@ -415,6 +424,7 @@ export class P2PSenderEngine {
     private callbacks: EngineCallbacks,
     private exportedKeyBase64: string | null = null
   ) {
+    this.compressor = new AdaptiveCompressor(manifest.fileName, manifest.mimeType);
     this.laneMetrics = Array.from({ length: manifest.parallelLanes }, (_, i) => ({
       laneId: i,
       bytesTransferred: 0,
@@ -672,7 +682,14 @@ export class P2PSenderEngine {
 
       if (!this.paused && !this.cancelled && this.pendingQueue.length === 0) {
         this.sendControl({ type: 'transfer-complete' });
-        this.callbacks.onStatus('verifying', 'Waiting for peer final integrity confirmation');
+        const c = this.compressor;
+        const saved = c.bytesIn > 0 ? Math.round((1 - c.bytesOut / c.bytesIn) * 100) : 0;
+        this.callbacks.onStatus(
+          'verifying',
+          saved > 0
+            ? `Waiting for peer final integrity confirmation (compression saved ${saved}% on compressible data)`
+            : 'Waiting for peer final integrity confirmation'
+        );
       }
     } catch (err) {
       if (!this.cancelled && !this.paused) {
@@ -714,19 +731,22 @@ export class P2PSenderEngine {
     const end = Math.min(this.file.size, start + this.manifest.chunkSize);
     const plainBuf = await this.file.slice(start, end).arrayBuffer();
     const useEnc = Boolean(this.manifest.encrypted && this.encryptionKey && this.ivPrefix);
-    // Hash and encrypt run in parallel on the native crypto thread pool.
-    const [hashBuf, wirePayload] = await Promise.all([
+    // Hash (of the original bytes) and compression run in parallel.
+    const [hashBuf, packed] = await Promise.all([
       crypto.subtle.digest('SHA-256', plainBuf),
-      useEnc
-        ? encryptChunk(this.encryptionKey!, this.ivPrefix!, chunkIndex, plainBuf)
-        : Promise.resolve(plainBuf),
+      this.compressor.maybeCompress(plainBuf),
     ]);
+    const body = packed ?? plainBuf;
+    const wirePayload = useEnc
+      ? await encryptChunk(this.encryptionKey!, this.ivPrefix!, chunkIndex, body)
+      : body;
     return {
       chunkIndex,
       plainLen: plainBuf.byteLength,
       plainHash: new Uint8Array(hashBuf),
       wireBytes: new Uint8Array(wirePayload),
       encrypted: useEnc,
+      compressed: packed !== null,
     };
   }
 
@@ -772,7 +792,7 @@ export class P2PSenderEngine {
         current = await nextPrep;
         nextPrep = takeNext();
 
-        const { chunkIndex, wireBytes, plainHash, encrypted, plainLen } = current;
+        const { chunkIndex, wireBytes, plainHash, encrypted, compressed, plainLen } = current;
         const sliceCount = Math.max(1, Math.ceil(wireBytes.byteLength / sliceBytes));
 
         for (let s = 0; s < sliceCount; s++) {
@@ -784,7 +804,15 @@ export class P2PSenderEngine {
           const sliceStart = s * sliceBytes;
           const sliceEnd = Math.min(wireBytes.byteLength, sliceStart + sliceBytes);
           dc.send(
-            encodeSliceFrame(chunkIndex, s, sliceCount, plainHash, encrypted, wireBytes.subarray(sliceStart, sliceEnd))
+            encodeSliceFrame(
+              chunkIndex,
+              s,
+              sliceCount,
+              plainHash,
+              encrypted,
+              wireBytes.subarray(sliceStart, sliceEnd),
+              compressed
+            )
           );
         }
 
@@ -824,25 +852,17 @@ export class P2PSenderEngine {
       const chunkIndex = this.pendingQueue.shift();
       if (chunkIndex === undefined) break;
 
-      const start = chunkIndex * this.manifest.chunkSize;
-      const end = Math.min(this.file.size, start + this.manifest.chunkSize);
-      const plainBuf = await this.file.slice(start, end).arrayBuffer();
-      const plainHash = new Uint8Array(await crypto.subtle.digest('SHA-256', plainBuf));
-
-      let wirePayload = plainBuf;
-      let isEncrypted = false;
-      if (this.manifest.encrypted && this.encryptionKey && this.ivPrefix) {
-        wirePayload = await encryptChunk(this.encryptionKey, this.ivPrefix, chunkIndex, plainBuf);
-        isEncrypted = true;
-      }
+      const prepared = await this.prepareChunk(chunkIndex);
+      const plainBuf = { byteLength: prepared.plainLen };
 
       const frame = encodeSliceFrame(
         chunkIndex,
         0,
         1,
-        plainHash,
-        isEncrypted,
-        new Uint8Array(wirePayload)
+        prepared.plainHash,
+        prepared.encrypted,
+        prepared.wireBytes,
+        prepared.compressed
       );
       if (!this.signaling.sendBinary(frame)) {
         this.pendingQueue.unshift(chunkIndex);
@@ -986,6 +1006,7 @@ interface PendingChunkAssembly {
   slices: Map<number, Uint8Array>;
   expectedHash: Uint8Array;
   encrypted: boolean;
+  compressed: boolean;
 }
 
 export class P2PReceiverEngine {
@@ -1285,6 +1306,7 @@ export class P2PReceiverEngine {
         slices: new Map(),
         expectedHash: decoded.expectedHash,
         encrypted: decoded.encrypted,
+        compressed: decoded.compressed,
       };
       this.pendingSlices.set(decoded.chunkIndex, assembly);
     }
@@ -1328,6 +1350,16 @@ export class P2PReceiverEngine {
           decoded.chunkIndex,
           combined.buffer
         );
+      } catch {
+        this.retriedCount += 1;
+        this.sendControl({ type: 'chunk-nack', chunkIndex: decoded.chunkIndex });
+        return;
+      }
+    }
+
+    if (assembly.compressed) {
+      try {
+        plainBuf = await inflateChunk(plainBuf);
       } catch {
         this.retriedCount += 1;
         this.sendControl({ type: 'chunk-nack', chunkIndex: decoded.chunkIndex });
