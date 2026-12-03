@@ -31,7 +31,7 @@ import {
   generateEncryptionKey,
 } from '../utils/crypto';
 import { formatBytes, formatCountdown, formatDuration } from '../utils/format';
-import { clearSessionStorage } from '../utils/idb';
+import { clearSessionStorage, forgetLibraryEntry, listLibrary, type LibraryEntry } from '../utils/idb';
 import { downloadFileFromVault, uploadFileToVault } from '../utils/vaultClient';
 import { P2PReceiverEngine, P2PSenderEngine, type ActiveTransport } from '../utils/webrtcEngine';
 
@@ -117,6 +117,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   // --- Receive State ---
   const [receiveInput, setReceiveInput] = useState<string>('');
   const [baseVersionFile, setBaseVersionFile] = useState<File | null>(null);
+  const [savedCopies, setSavedCopies] = useState<LibraryEntry[]>([]);
+  const refreshSavedCopies = useCallback(() => {
+    listLibrary().then(setSavedCopies).catch(() => setSavedCopies([]));
+  }, []);
+  useEffect(() => {
+    refreshSavedCopies();
+  }, [refreshSavedCopies]);
+  const forgetSavedCopy = async (fileName: string) => {
+    await forgetLibraryEntry(fileName).catch(() => {});
+    refreshSavedCopies();
+  };
   const [receiveKey, setReceiveKey] = useState<string | null>(null);
   const [receiveMode, setReceiveMode] = useState<TransferMode>('p2p');
   const [receiveStatus, setReceiveStatus] = useState<TransferStatus>('idle');
@@ -450,6 +461,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         onManifest: (manifest) => setReceiveManifest(manifest),
         onProgress: (info) => setReceiveProgress(info),
         onComplete: ({ blob }) => {
+          setTimeout(refreshSavedCopies, 500);
           if (blob) {
             const url = URL.createObjectURL(blob);
             setReceivedBlobUrl(url);
@@ -1069,6 +1081,10 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 <label htmlFor="rx-base" className="text-xs font-medium text-slate-700">
                   Previous version (optional): download only what changed
                 </label>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Files you received before in this browser are reused automatically. Pick a file only if
+                  your previous version came from somewhere else.
+                </p>
                 <div className="mt-1.5 flex flex-wrap items-center gap-3">
                   <input
                     id="rx-base"
@@ -1083,6 +1099,30 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     </span>
                   )}
                 </div>
+                {savedCopies.length > 0 && (
+                  <details className="mt-2 text-xs text-slate-600">
+                    <summary className="cursor-pointer select-none">
+                      Saved copies in this browser ({savedCopies.length},{' '}
+                      {formatBytes(savedCopies.reduce((n, c) => n + c.fileSize, 0))})
+                    </summary>
+                    <ul className="mt-1.5 space-y-1">
+                      {savedCopies.map((c) => (
+                        <li key={c.fileName} className="flex items-center justify-between gap-3">
+                          <span className="truncate font-mono">
+                            {c.fileName} · {formatBytes(c.fileSize)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void forgetSavedCopy(c.fileName)}
+                            className="shrink-0 rounded border border-slate-200 px-2 py-0.5 hover:bg-slate-50 cursor-pointer"
+                          >
+                            Forget
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-3">

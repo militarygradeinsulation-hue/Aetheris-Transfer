@@ -1,9 +1,23 @@
 import type { FileManifest } from '../types/transfer';
 
 const DB_NAME = 'aetheris-transfer-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const CHUNK_STORE = 'chunks';
 const MANIFEST_STORE = 'manifests';
+const LIBRARY_STORE = 'library';
+// Completed files kept for delta sync. Oldest beyond this are evicted.
+const MAX_LIBRARY_ENTRIES = 20;
+
+/** Last completed copy of a file, keyed by file name. Its chunks stay in CHUNK_STORE. */
+export interface LibraryEntry {
+  fileName: string;
+  sessionId: string;
+  fileSize: number;
+  chunkSize: number;
+  totalChunks: number;
+  mimeType: string;
+  completedAt: number;
+}
 
 interface StoredChunk {
   id: string;
@@ -27,6 +41,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(MANIFEST_STORE)) {
         db.createObjectStore(MANIFEST_STORE, { keyPath: 'sessionId' });
+      }
+      if (!db.objectStoreNames.contains(LIBRARY_STORE)) {
+        db.createObjectStore(LIBRARY_STORE, { keyPath: 'fileName' });
       }
     };
     req.onsuccess = () => {
@@ -190,4 +207,85 @@ export async function clearSessionStorage(sessionId: string): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+/** Read several chunks in one transaction. Missing chunks come back undefined. */
+export async function getChunks(
+  sessionId: string,
+  indices: number[]
+): Promise<Array<ArrayBuffer | undefined>> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CHUNK_STORE, 'readonly');
+    const store = tx.objectStore(CHUNK_STORE);
+    const out: Array<ArrayBuffer | undefined> = new Array(indices.length);
+    indices.forEach((idx, i) => {
+      const req = store.get(`${sessionId}:${idx}`);
+      req.onsuccess = () => {
+        out[i] = (req.result as StoredChunk | undefined)?.data;
+      };
+    });
+    tx.oncomplete = () => resolve(out);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getLibraryEntry(fileName: string): Promise<LibraryEntry | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LIBRARY_STORE, 'readonly');
+    const req = tx.objectStore(LIBRARY_STORE).get(fileName);
+    req.onsuccess = () => resolve((req.result as LibraryEntry | undefined) ?? null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function listLibrary(): Promise<LibraryEntry[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LIBRARY_STORE, 'readonly');
+    const req = tx.objectStore(LIBRARY_STORE).getAll();
+    req.onsuccess = () =>
+      resolve((req.result as LibraryEntry[]).sort((a, b) => b.completedAt - a.completedAt));
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function deleteLibraryRecord(fileName: string): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(LIBRARY_STORE, 'readwrite');
+    tx.objectStore(LIBRARY_STORE).delete(fileName);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+/** Remove a saved copy and free its chunks. */
+export async function forgetLibraryEntry(fileName: string): Promise<void> {
+  const entry = await getLibraryEntry(fileName);
+  await deleteLibraryRecord(fileName);
+  if (entry) await clearSessionStorage(entry.sessionId);
+}
+
+/**
+ * Record a completed file as the newest copy of its name. Frees the chunks of the
+ * copy it replaces and evicts the oldest entries beyond the cap.
+ */
+export async function rememberCompletedFile(entry: LibraryEntry): Promise<void> {
+  const previous = await getLibraryEntry(entry.fileName);
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(LIBRARY_STORE, 'readwrite');
+    tx.objectStore(LIBRARY_STORE).put(entry);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  if (previous && previous.sessionId !== entry.sessionId) {
+    await clearSessionStorage(previous.sessionId).catch(() => {});
+  }
+  const all = await listLibrary();
+  for (const old of all.slice(MAX_LIBRARY_ENTRIES)) {
+    await forgetLibraryEntry(old.fileName).catch(() => {});
+  }
 }

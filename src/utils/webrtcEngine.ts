@@ -9,7 +9,9 @@ import {
   assembleSessionBlob,
   buildContiguousPrefixBlob,
   getManifest,
+  getLibraryEntry,
   getReceivedChunkIndices,
+  rememberCompletedFile,
   saveChunk,
   saveManifest,
 } from './idb';
@@ -18,6 +20,8 @@ import {
   SIGNATURE_BATCH,
   base64ToBytes,
   bytesToBase64,
+  readBaseRange,
+  type BaseRef,
   weakChecksum,
   type DeltaJob,
   type DeltaWorkerMessage,
@@ -1069,6 +1073,8 @@ export class P2PReceiverEngine {
   private cancelled = false;
   private senderCompletedSignal = false;
   private baseFile: File | null = null;
+  private baseRef: BaseRef | null = null;
+  private baseLabel = '';
   private sigWeak: number[] = [];
   private sigStrong: Uint8Array | null = null;
   private sigReceived = 0;
@@ -1260,7 +1266,8 @@ export class P2PReceiverEngine {
           this.wakeLock = wl;
         });
 
-        if (this.baseFile && manifest.totalChunks > 0 && alreadyReceived.length < manifest.totalChunks) {
+        this.baseRef = await this.resolveBase(manifest);
+        if (this.baseRef && manifest.totalChunks > 0 && alreadyReceived.length < manifest.totalChunks) {
           this.sigWeak = new Array(manifest.totalChunks).fill(0);
           this.sigStrong = new Uint8Array(manifest.totalChunks * 32);
           this.sigReceived = 0;
@@ -1302,12 +1309,36 @@ export class P2PReceiverEngine {
     this.baseFile = file;
   }
 
+  /** Picked file wins; otherwise the last completed copy of the same file name in this browser. */
+  private async resolveBase(manifest: FileManifest): Promise<BaseRef | null> {
+    if (this.baseFile) {
+      this.baseLabel = 'your previous version';
+      return { kind: 'file', file: this.baseFile };
+    }
+    try {
+      const entry = await getLibraryEntry(manifest.fileName);
+      if (entry && entry.sessionId !== manifest.sessionId && entry.fileSize > 0) {
+        this.baseLabel = 'the copy saved in this browser';
+        return {
+          kind: 'idb',
+          sessionId: entry.sessionId,
+          chunkSize: entry.chunkSize,
+          totalChunks: entry.totalChunks,
+          size: entry.fileSize,
+        };
+      }
+    } catch {
+      // Library unavailable: full download.
+    }
+    return null;
+  }
+
   private async runDeltaMatch(): Promise<void> {
     const manifest = this.manifest!;
-    const base = this.baseFile!;
+    const base = this.baseRef!;
     const strong = this.sigStrong!;
     this.sigStrong = null;
-    this.callbacks.onStatus('preparing', 'Scanning previous version for reusable data');
+    this.callbacks.onStatus('preparing', `Scanning ${this.baseLabel} for reusable data`);
 
     let matches: Array<[number, number]> = [];
     try {
@@ -1320,7 +1351,7 @@ export class P2PReceiverEngine {
             const pct = Math.round((m.scannedBytes / Math.max(1, m.totalBytes)) * 100);
             this.callbacks.onStatus(
               'preparing',
-              `Scanning previous version: ${pct}% (${m.matched} chunks reusable so far)`
+              `Scanning ${this.baseLabel}: ${pct}% (${m.matched} chunks reusable so far)`
             );
           } else if (m.type === 'done') {
             w.terminate();
@@ -1336,7 +1367,7 @@ export class P2PReceiverEngine {
         };
         const job: DeltaJob = {
           type: 'match',
-          baseFile: base,
+          base,
           chunkSize: manifest.chunkSize,
           fileSize: manifest.fileSize,
           totalChunks: manifest.totalChunks,
@@ -1358,8 +1389,12 @@ export class P2PReceiverEngine {
     for (const [idx, offset] of matches) {
       if (this.verifiedSet.has(idx)) continue;
       const len = Math.min(manifest.chunkSize, manifest.fileSize - idx * manifest.chunkSize);
-      const data = await base.slice(offset, offset + len).arrayBuffer();
-      await saveChunk(manifest.sessionId, idx, data);
+      try {
+        const data = await readBaseRange(base, offset, offset + len);
+        await saveChunk(manifest.sessionId, idx, data.buffer);
+      } catch {
+        continue; // This chunk will be downloaded instead.
+      }
       this.verifiedSet.add(idx);
       this.bytesReceived += len;
       reused += len;
@@ -1371,8 +1406,8 @@ export class P2PReceiverEngine {
     this.callbacks.onStatus(
       'transferring',
       reused > 0
-        ? `Reused ${formatBytes(reused)} from previous version. Downloading ${needed} changed chunk(s).`
-        : 'No reusable data in previous version. Downloading full file.'
+        ? `Reused ${formatBytes(reused)} from ${this.baseLabel}. Downloading ${needed} changed chunk(s).`
+        : `No reusable data in ${this.baseLabel}. Downloading full file.`
     );
     this.emitProgress();
     this.sendControl({
@@ -1561,6 +1596,18 @@ export class P2PReceiverEngine {
       this.manifest.totalChunks,
       this.manifest.mimeType
     );
+
+    // Keep this copy so the next version of the same file only downloads changes.
+    const m = this.manifest;
+    void rememberCompletedFile({
+      fileName: m.fileName,
+      sessionId: m.sessionId,
+      fileSize: m.fileSize,
+      chunkSize: m.chunkSize,
+      totalChunks: m.totalChunks,
+      mimeType: m.mimeType,
+      completedAt: Date.now(),
+    }).catch(() => {});
 
     this.sendControl({ type: 'receiver-verified', verified: true });
     void this.wakeLock?.release();

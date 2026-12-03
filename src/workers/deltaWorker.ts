@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { weakChecksum, type DeltaJob, type DeltaWorkerMessage } from '../utils/delta';
+import { baseSize as sizeOf, readBaseRange, weakChecksum, type DeltaJob, type DeltaWorkerMessage } from '../utils/delta';
 
 // Reads the base file in 64 MB windows and rolls a weak checksum one byte at a time.
 // Weak hits are confirmed with SHA-256 before a chunk counts as matched.
@@ -23,8 +23,8 @@ async function sha256(view: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
 
 async function runMatch(job: DeltaJob): Promise<void> {
   const L = job.chunkSize;
-  const base = job.baseFile;
-  const baseSize = base.size;
+  const base = job.base;
+  const baseSize = sizeOf(base);
   const skip = new Set(job.skip);
   const matched = new Set<number>();
   const matches: Array<[number, number]> = [];
@@ -60,7 +60,7 @@ async function runMatch(job: DeltaJob): Promise<void> {
       if (k + L > bufEnd || k < bufStart) {
         bufStart = k;
         bufEnd = Math.min(baseSize, k + SEGMENT_BYTES + L);
-        buf = new Uint8Array(await base.slice(bufStart, bufEnd).arrayBuffer());
+        buf = await readBaseRange(base, bufStart, bufEnd);
         fresh = true;
       }
       const off = k - bufStart;
@@ -116,7 +116,7 @@ async function runMatch(job: DeltaJob): Promise<void> {
     const candidates = new Set([lastIdx * L, baseSize - lastLen]);
     for (const start of candidates) {
       if (start < 0 || start + lastLen > baseSize) continue;
-      const bytes = new Uint8Array(await base.slice(start, start + lastLen).arrayBuffer());
+      const bytes = await readBaseRange(base, start, start + lastLen);
       if (weakChecksum(bytes) !== job.weak[lastIdx]) continue;
       if (sameDigest(await sha256(bytes), job.strong, lastIdx * 32)) {
         matches.push([lastIdx, start]);

@@ -1,3 +1,5 @@
+import { getChunks } from './idb';
+
 // Delta sync primitives (zsync-style, receiver-side matching).
 //
 // Sender: publishes a signature per fixed chunk: weak rolling checksum + SHA-256.
@@ -41,10 +43,45 @@ export function base64ToBytes(b64: string): Uint8Array {
 
 export const SIGNATURE_BATCH = 512;
 
+/**
+ * Where the previous version lives: a file the user picked, or chunks of an
+ * earlier completed transfer saved in this browser. IDB reads are lazy, so a
+ * multi-GB previous version never sits in memory at once.
+ */
+export type BaseRef =
+  | { kind: 'file'; file: Blob }
+  | { kind: 'idb'; sessionId: string; chunkSize: number; totalChunks: number; size: number };
+
+export function baseSize(ref: BaseRef): number {
+  return ref.kind === 'file' ? ref.file.size : ref.size;
+}
+
+export async function readBaseRange(ref: BaseRef, start: number, end: number): Promise<Uint8Array<ArrayBuffer>> {
+  if (ref.kind === 'file') {
+    return new Uint8Array(await ref.file.slice(start, end).arrayBuffer());
+  }
+  const out = new Uint8Array(Math.max(0, end - start));
+  if (out.length === 0) return out;
+  const first = Math.floor(start / ref.chunkSize);
+  const last = Math.min(ref.totalChunks - 1, Math.floor((end - 1) / ref.chunkSize));
+  const indices: number[] = [];
+  for (let i = first; i <= last; i++) indices.push(i);
+  const parts = await getChunks(ref.sessionId, indices);
+  for (let n = 0; n < indices.length; n++) {
+    const part = parts[n];
+    if (!part) throw new Error(`Saved copy is missing chunk ${indices[n]}.`);
+    const partStart = indices[n] * ref.chunkSize;
+    const from = Math.max(start, partStart);
+    const to = Math.min(end, partStart + part.byteLength);
+    if (to > from) out.set(new Uint8Array(part, from - partStart, to - from), from - start);
+  }
+  return out;
+}
+
 /** Matcher job sent to the delta worker. */
 export interface DeltaJob {
   type: 'match';
-  baseFile: File;
+  base: BaseRef;
   chunkSize: number;
   fileSize: number;
   totalChunks: number;
