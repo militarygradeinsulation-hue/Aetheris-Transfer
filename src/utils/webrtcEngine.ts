@@ -16,6 +16,8 @@ import {
   saveChunk,
 } from './chunkStore';
 import { AdaptiveCompressor, inflateChunk } from './compress';
+import { detectPcmLayout, looksLikePcmFile, type PcmLayout } from './pcmCodec';
+import { pcmDecode, pcmEncode } from './pcmClient';
 import {
   SIGNATURE_BATCH,
   base64ToBytes,
@@ -56,7 +58,10 @@ if (typeof window !== 'undefined') void getIceServers();
 // 52-byte binary frame header:
 // [0..3] chunkIndex, [4..7] sliceIndex, [8..11] sliceCount,
 // [12..15] slicePayloadLen, [16..47] plainSha256 (32B), [48..51] flags
-// flags: bit0 = AES-GCM encrypted, bit1 = deflate-raw compressed (applied before encryption)
+// flags: bit0 = AES-GCM encrypted, bit1 = deflate-raw compressed,
+//        bit2 = lossless PCM audio coded (codecs apply before encryption)
+const CODEC_DEFLATE = 2;
+const CODEC_PCM = 4;
 const HEADER_BYTES = 52;
 // Slice size adapts to the negotiated SCTP max message size (up to 256 KB).
 // Larger messages cut per-message overhead in the SCTP stack by ~8x vs 32 KB.
@@ -75,7 +80,7 @@ interface PreparedChunk {
   plainHash: Uint8Array;
   wireBytes: Uint8Array;
   encrypted: boolean;
-  compressed: boolean;
+  codecFlags: number;
 }
 
 export type ActiveTransport = 'webrtc' | 'ws-relay' | 'http-relay';
@@ -118,7 +123,7 @@ function encodeSliceFrame(
   sha256Bytes: Uint8Array,
   encrypted: boolean,
   slicePayload: Uint8Array,
-  compressed = false
+  codecFlags = 0
 ): ArrayBuffer {
   const frame = new ArrayBuffer(HEADER_BYTES + slicePayload.byteLength);
   const view = new DataView(frame);
@@ -128,7 +133,7 @@ function encodeSliceFrame(
   view.setUint32(12, slicePayload.byteLength, false);
   const outBytes = new Uint8Array(frame);
   outBytes.set(sha256Bytes.subarray(0, 32), 16);
-  view.setUint32(48, (encrypted ? 1 : 0) | (compressed ? 2 : 0), false);
+  view.setUint32(48, (encrypted ? 1 : 0) | (codecFlags & (CODEC_DEFLATE | CODEC_PCM)), false);
   outBytes.set(slicePayload, HEADER_BYTES);
   return frame;
 }
@@ -141,6 +146,7 @@ function decodeSliceFrame(frame: ArrayBuffer): {
   expectedHash: Uint8Array;
   encrypted: boolean;
   compressed: boolean;
+  pcm: boolean;
   payload: Uint8Array;
 } {
   const view = new DataView(frame);
@@ -151,7 +157,8 @@ function decodeSliceFrame(frame: ArrayBuffer): {
   const expectedHash = new Uint8Array(frame.slice(16, 48));
   const flags = view.getUint32(48, false);
   const encrypted = (flags & 1) !== 0;
-  const compressed = (flags & 2) !== 0;
+  const compressed = (flags & CODEC_DEFLATE) !== 0;
+  const pcm = (flags & CODEC_PCM) !== 0;
   const payload = new Uint8Array(frame, HEADER_BYTES, slicePayloadLen);
   return {
     chunkIndex,
@@ -161,6 +168,7 @@ function decodeSliceFrame(frame: ArrayBuffer): {
     expectedHash,
     encrypted,
     compressed,
+    pcm,
     payload,
   };
 }
@@ -430,6 +438,9 @@ export class P2PSenderEngine {
   private startTime = 0;
   private laneMetrics: LaneMetrics[] = [];
   private compressor: AdaptiveCompressor;
+  private pcmLayoutPromise: Promise<PcmLayout | null> | null = null;
+  private pcmIn = 0;
+  private pcmOut = 0;
   private activeTargetClientId: string | null = null;
   private pumpActive = false;
   private signatureSending = false;
@@ -735,11 +746,14 @@ export class P2PSenderEngine {
       if (!this.paused && !this.cancelled && this.pendingQueue.length === 0) {
         this.sendControl({ type: 'transfer-complete' });
         const c = this.compressor;
-        const saved = c.bytesIn > 0 ? Math.round((1 - c.bytesOut / c.bytesIn) * 100) : 0;
+        const inBytes = c.bytesIn + this.pcmIn;
+        const outBytes = c.bytesOut + this.pcmOut;
+        const saved = inBytes > 0 ? Math.round((1 - outBytes / inBytes) * 100) : 0;
+        const what = this.pcmIn > 0 ? 'lossless audio coding' : 'compression';
         this.callbacks.onStatus(
           'verifying',
           saved > 0
-            ? `Waiting for peer final integrity confirmation (compression saved ${saved}% on compressible data)`
+            ? `Waiting for peer final integrity confirmation (${what} saved ${saved}%, ${formatBytes(inBytes - outBytes)} not sent)`
             : 'Waiting for peer final integrity confirmation'
         );
       }
@@ -778,27 +792,64 @@ export class P2PSenderEngine {
     });
   }
 
+  private getPcmLayout(): Promise<PcmLayout | null> {
+    if (!this.pcmLayoutPromise) {
+      this.pcmLayoutPromise = looksLikePcmFile(this.manifest.fileName, this.manifest.mimeType)
+        ? detectPcmLayout(this.file).catch(() => null)
+        : Promise.resolve(null);
+    }
+    return this.pcmLayoutPromise;
+  }
+
   private async prepareChunk(chunkIndex: number): Promise<PreparedChunk> {
     const start = chunkIndex * this.manifest.chunkSize;
     const end = Math.min(this.file.size, start + this.manifest.chunkSize);
-    const plainBuf = await this.file.slice(start, end).arrayBuffer();
+    let plainBuf = await this.file.slice(start, end).arrayBuffer();
+    const plainLen = plainBuf.byteLength;
     const useEnc = Boolean(this.manifest.encrypted && this.encryptionKey && this.ivPrefix);
-    // Hash (of the original bytes) and compression run in parallel.
-    const [hashBuf, packed] = await Promise.all([
-      crypto.subtle.digest('SHA-256', plainBuf),
-      this.compressor.maybeCompress(plainBuf),
+    // digest() copies its input synchronously, so the buffer can move to a worker right after.
+    const hashPromise = crypto.subtle.digest('SHA-256', plainBuf);
+
+    let body: ArrayBuffer | null = null;
+    let codecFlags = 0;
+    const layout = await this.getPcmLayout();
+    if (layout) {
+      // Lossless audio coding on the worker pool; falls back below if it does not pay off.
+      try {
+        const r = await pcmEncode(plainBuf, start, layout);
+        plainBuf = r.original;
+        if (r.packed) {
+          body = r.packed;
+          codecFlags = CODEC_PCM;
+          this.pcmIn += plainLen;
+          this.pcmOut += r.packed.byteLength;
+        }
+      } catch {
+        // Worker failure: re-read the chunk (the buffer may have been transferred) and continue.
+        plainBuf = await this.file.slice(start, end).arrayBuffer();
+      }
+    }
+    if (!body) {
+      const packed = await this.compressor.maybeCompress(plainBuf);
+      if (packed) {
+        body = packed;
+        codecFlags = CODEC_DEFLATE;
+      } else {
+        body = plainBuf;
+      }
+    }
+
+    const [hashBuf, wirePayload] = await Promise.all([
+      hashPromise,
+      useEnc ? encryptChunk(this.encryptionKey!, this.ivPrefix!, chunkIndex, body) : Promise.resolve(body),
     ]);
-    const body = packed ?? plainBuf;
-    const wirePayload = useEnc
-      ? await encryptChunk(this.encryptionKey!, this.ivPrefix!, chunkIndex, body)
-      : body;
     return {
       chunkIndex,
-      plainLen: plainBuf.byteLength,
+      plainLen,
       plainHash: new Uint8Array(hashBuf),
       wireBytes: new Uint8Array(wirePayload),
       encrypted: useEnc,
-      compressed: packed !== null,
+      codecFlags,
     };
   }
 
@@ -844,7 +895,7 @@ export class P2PSenderEngine {
         current = await nextPrep;
         nextPrep = takeNext();
 
-        const { chunkIndex, wireBytes, plainHash, encrypted, compressed, plainLen } = current;
+        const { chunkIndex, wireBytes, plainHash, encrypted, codecFlags, plainLen } = current;
         const sliceCount = Math.max(1, Math.ceil(wireBytes.byteLength / sliceBytes));
 
         for (let s = 0; s < sliceCount; s++) {
@@ -863,7 +914,7 @@ export class P2PSenderEngine {
               plainHash,
               encrypted,
               wireBytes.subarray(sliceStart, sliceEnd),
-              compressed
+              codecFlags
             )
           );
         }
@@ -914,7 +965,7 @@ export class P2PSenderEngine {
         prepared.plainHash,
         prepared.encrypted,
         prepared.wireBytes,
-        prepared.compressed
+        prepared.codecFlags
       );
       if (!this.signaling.sendBinary(frame)) {
         this.pendingQueue.unshift(chunkIndex);
@@ -1060,6 +1111,7 @@ interface PendingChunkAssembly {
   expectedHash: Uint8Array;
   encrypted: boolean;
   compressed: boolean;
+  pcm: boolean;
 }
 
 export class P2PReceiverEngine {
@@ -1564,6 +1616,7 @@ export class P2PReceiverEngine {
         expectedHash: decoded.expectedHash,
         encrypted: decoded.encrypted,
         compressed: decoded.compressed,
+        pcm: decoded.pcm,
       };
       this.pendingSlices.set(decoded.chunkIndex, assembly);
     }
@@ -1614,7 +1667,15 @@ export class P2PReceiverEngine {
       }
     }
 
-    if (assembly.compressed) {
+    if (assembly.pcm) {
+      try {
+        plainBuf = await pcmDecode(plainBuf);
+      } catch {
+        this.retriedCount += 1;
+        this.sendControl({ type: 'chunk-nack', chunkIndex: decoded.chunkIndex });
+        return;
+      }
+    } else if (assembly.compressed) {
       try {
         plainBuf = await inflateChunk(plainBuf);
       } catch {
