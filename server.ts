@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
@@ -15,7 +17,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB specification cap
-const MAX_SINGLE_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MB per HTTP chunk upload
+const MAX_SINGLE_CHUNK_BYTES = 32 * 1024 * 1024; // 32 MB per HTTP chunk upload
 const VAULT_BASE_DIR = path.resolve(os.tmpdir(), 'aetheris-vault');
 
 fs.mkdirSync(VAULT_BASE_DIR, { recursive: true });
@@ -66,6 +68,11 @@ function resolveVaultChunkPath(sessionId: string, chunkIndex: number): string | 
   return chunkPath;
 }
 
+interface DriveBridgeInfo {
+  fileId: string;
+  accessToken: string;
+}
+
 interface VaultSessionRecord {
   id: string;
   fileName: string;
@@ -82,9 +89,17 @@ interface VaultSessionRecord {
   createdAt: number;
   expiresAt: number;
   completed: boolean;
+  sourceType: 'disk' | 'drive-bridge';
+  driveBridge?: DriveBridgeInfo;
+  sseSubscribers: Set<Response>;
 }
 
 const vaultSessions = new Map<string, VaultSessionRecord>();
+const completedFingerprintMap = new Map<string, string>();
+
+function fingerprintKey(fileHash: string, fileSize: number): string {
+  return `${fileHash}:${fileSize}`;
+}
 
 function serializeVaultSession(rec: VaultSessionRecord) {
   return {
@@ -94,8 +109,8 @@ function serializeVaultSession(rec: VaultSessionRecord) {
     mimeType: rec.mimeType,
     chunkSize: rec.chunkSize,
     totalChunks: rec.totalChunks,
-    uploadedChunks: rec.uploadedChunks.size,
-    presentChunkIndices: Array.from(rec.uploadedChunks).sort((a, b) => a - b),
+    uploadedChunks: rec.driveBridge ? rec.totalChunks : rec.uploadedChunks.size,
+    presentChunkIndices: rec.driveBridge ? [] : Array.from(rec.uploadedChunks).sort((a, b) => a - b),
     fileHash: rec.fileHash,
     encrypted: rec.encrypted,
     ivBase: rec.ivBase,
@@ -104,10 +119,41 @@ function serializeVaultSession(rec: VaultSessionRecord) {
     createdAt: rec.createdAt,
     expiresAt: rec.expiresAt,
     completed: rec.completed,
+    sourceType: rec.sourceType,
   };
 }
 
+function notifyVaultSubscribers(rec: VaultSessionRecord, eventName: string, payload: unknown) {
+  const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const res of rec.sseSubscribers) {
+    if (!res.writableEnded) {
+      res.write(frame);
+    } else {
+      rec.sseSubscribers.delete(res);
+    }
+  }
+}
+
 async function purgeVaultSession(sessionId: string): Promise<boolean> {
+  const rec = vaultSessions.get(sessionId);
+  if (rec) {
+    if (rec.fileHash && !rec.encrypted) {
+      const fpKey = fingerprintKey(rec.fileHash, rec.fileSize);
+      if (completedFingerprintMap.get(fpKey) === sessionId) {
+        completedFingerprintMap.delete(fpKey);
+      }
+    }
+    if (rec.driveBridge) {
+      rec.driveBridge.accessToken = '';
+      rec.driveBridge = undefined;
+    }
+    for (const res of rec.sseSubscribers) {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+    rec.sseSubscribers.clear();
+  }
   const existed = vaultSessions.delete(sessionId);
   const dir = resolveVaultSessionDir(sessionId);
   if (dir && fs.existsSync(dir)) {
@@ -146,7 +192,7 @@ interface SignalingRoom {
   lastActivityAt: number;
 }
 
-const MAX_ROOM_RELAY_BYTES = 64 * 1024 * 1024; // 64 MB rolling relay window per room
+const MAX_ROOM_RELAY_BYTES = 256 * 1024 * 1024; // 256 MB rolling relay window per room
 const signalingRooms = new Map<string, SignalingRoom>();
 
 interface SocketMeta {
@@ -345,9 +391,9 @@ async function startServer() {
     const ttl = typeof ttlSeconds === 'number' && ttlSeconds >= 60 && ttlSeconds <= 86400 ? ttlSeconds : 3600;
 
     const recommendedChunkBytes =
-      fileSize > 4 * 1024 * 1024 * 1024
-        ? 12 * 1024 * 1024
-        : fileSize > 512 * 1024 * 1024
+      fileSize > 1024 * 1024 * 1024
+        ? 16 * 1024 * 1024
+        : fileSize > 256 * 1024 * 1024
           ? 8 * 1024 * 1024
           : fileSize > 64 * 1024 * 1024
             ? 4 * 1024 * 1024
@@ -412,15 +458,38 @@ async function startServer() {
         return;
       }
 
-      const cap = await getVaultCapacity();
-      if (cap.freeBytes > 0 && fileSize > cap.usableBytes) {
-        const usableGb = (cap.usableBytes / (1024 * 1024 * 1024)).toFixed(2);
-        res.status(507).json({
-          error: `Temporary Vault currently has ${usableGb} GB available on server disk. Use Direct P2P (WebRTC) for files this size — peer-to-peer streams up to 50 GB directly with zero server storage.`,
-          usableBytes: cap.usableBytes,
-          freeBytes: cap.freeBytes,
-        });
-        return;
+      const fileHash = typeof body.fileHash === 'string' ? body.fileHash.slice(0, 128) : '';
+      const encrypted = Boolean(body.encrypted);
+
+      // Content-addressed instant deduplication for matching active unencrypted uploads
+      let dedupSource: VaultSessionRecord | null = null;
+      if (!encrypted && fileHash) {
+        const existingId = completedFingerprintMap.get(fingerprintKey(fileHash, fileSize));
+        const candidate = existingId ? vaultSessions.get(existingId) : undefined;
+        if (
+          candidate &&
+          Date.now() < candidate.expiresAt &&
+          candidate.completed &&
+          !candidate.encrypted &&
+          candidate.sourceType === 'disk' &&
+          candidate.chunkSize === chunkSize &&
+          candidate.totalChunks === totalChunks
+        ) {
+          dedupSource = candidate;
+        }
+      }
+
+      if (!dedupSource) {
+        const cap = await getVaultCapacity();
+        if (cap.freeBytes > 0 && fileSize > cap.usableBytes) {
+          const usableGb = (cap.usableBytes / (1024 * 1024 * 1024)).toFixed(2);
+          res.status(507).json({
+            error: `Temporary Vault currently has ${usableGb} GB available on server disk. Use Direct P2P (WebRTC) for files this size — peer-to-peer streams up to 50 GB directly with zero server storage.`,
+            usableBytes: cap.usableBytes,
+            freeBytes: cap.freeBytes,
+          });
+          return;
+        }
       }
 
       const sessionDir = resolveVaultSessionDir(requestedId);
@@ -430,6 +499,112 @@ async function startServer() {
       }
       await fs.promises.mkdir(sessionDir, { recursive: true });
 
+      const uploadedChunks = new Set<number>();
+      let completed = false;
+
+      if (dedupSource) {
+        try {
+          for (let i = 0; i < totalChunks; i++) {
+            const srcPath = resolveVaultChunkPath(dedupSource.id, i);
+            const dstPath = resolveVaultChunkPath(requestedId, i);
+            if (!srcPath || !dstPath || !fs.existsSync(srcPath)) {
+              throw new Error('Missing dedup chunk');
+            }
+            await fs.promises.link(srcPath, dstPath);
+            uploadedChunks.add(i);
+          }
+          completed = uploadedChunks.size === totalChunks;
+        } catch {
+          uploadedChunks.clear();
+          completed = false;
+        }
+      }
+
+      const now = Date.now();
+      const rec: VaultSessionRecord = {
+        id: requestedId,
+        fileName,
+        fileSize,
+        mimeType: typeof body.mimeType === 'string' ? body.mimeType.slice(0, 128) : 'application/octet-stream',
+        chunkSize,
+        totalChunks,
+        uploadedChunks,
+        fileHash,
+        encrypted,
+        ivBase: typeof body.ivBase === 'string' ? body.ivBase.slice(0, 64) : undefined,
+        burnAfterDownload: Boolean(body.burnAfterDownload),
+        downloadCount: 0,
+        createdAt: now,
+        expiresAt: now + ttlSeconds * 1000,
+        completed,
+        sourceType: 'disk',
+        sseSubscribers: new Set(),
+      };
+
+      vaultSessions.set(requestedId, rec);
+      res.status(201).json({ session: serializeVaultSession(rec), deduplicated: completed });
+    } catch {
+      res.status(500).json({ error: 'Failed to initialize vault session.' });
+    }
+  });
+
+  // Instant Cloud-to-Cloud Drive Bridge: 0s upload, 0 bytes of server disk
+  app.post('/api/vault/drive-bridge', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.header('authorization') || '';
+      const accessToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!accessToken) {
+        res.status(401).json({ error: 'Google Drive authorization bearer token is required.' });
+        return;
+      }
+
+      const body = req.body ?? {};
+      const requestedId = typeof body.id === 'string' && isValidSessionId(body.id)
+        ? body.id
+        : `aeth-${crypto.randomBytes(4).toString('hex')}`;
+
+      if (vaultSessions.has(requestedId)) {
+        res.status(409).json({ error: 'Session ID already exists.' });
+        return;
+      }
+
+      const fileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
+      const fileName = sanitizeFileName(String(body.fileName || 'drive-file.bin'));
+      const fileSize = Number(body.fileSize);
+      const chunkSize = Number(body.chunkSize || 16 * 1024 * 1024);
+      const ttlSeconds = Math.min(86400, Math.max(60, Number(body.ttlSeconds || 3600)));
+
+      if (!fileId || fileId.length > 256) {
+        res.status(400).json({ error: 'Valid Google Drive fileId is required.' });
+        return;
+      }
+      if (!Number.isFinite(fileSize) || fileSize <= 0 || fileSize > MAX_FILE_BYTES) {
+        res.status(400).json({ error: 'File size must be between 1 byte and 50 GB.' });
+        return;
+      }
+      if (!Number.isInteger(chunkSize) || chunkSize < 16384 || chunkSize > MAX_SINGLE_CHUNK_BYTES) {
+        res.status(400).json({ error: 'Invalid chunkSize.' });
+        return;
+      }
+
+      // Quick metadata verification with Google Drive before issuing instant link
+      const verifyRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,size&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      if (verifyRes.status === 401) {
+        res.status(401).json({ error: 'Google Drive session expired. Please sign in with Google again.' });
+        return;
+      }
+      if (!verifyRes.ok) {
+        const errBody = await verifyRes.json().catch(() => null);
+        res.status(verifyRes.status).json({
+          error: errBody?.error?.message || 'Unable to verify Google Drive file access.',
+        });
+        return;
+      }
+
+      const totalChunks = Math.max(1, Math.ceil(fileSize / chunkSize));
       const now = Date.now();
       const rec: VaultSessionRecord = {
         id: requestedId,
@@ -440,19 +615,21 @@ async function startServer() {
         totalChunks,
         uploadedChunks: new Set<number>(),
         fileHash: typeof body.fileHash === 'string' ? body.fileHash.slice(0, 128) : '',
-        encrypted: Boolean(body.encrypted),
-        ivBase: typeof body.ivBase === 'string' ? body.ivBase.slice(0, 64) : undefined,
+        encrypted: false,
         burnAfterDownload: Boolean(body.burnAfterDownload),
         downloadCount: 0,
         createdAt: now,
         expiresAt: now + ttlSeconds * 1000,
-        completed: false,
+        completed: true,
+        sourceType: 'drive-bridge',
+        driveBridge: { fileId, accessToken },
+        sseSubscribers: new Set(),
       };
 
       vaultSessions.set(requestedId, rec);
       res.status(201).json({ session: serializeVaultSession(rec) });
     } catch {
-      res.status(500).json({ error: 'Failed to initialize vault session.' });
+      res.status(500).json({ error: 'Failed to create Google Drive cloud bridge session.' });
     }
   });
 
@@ -471,6 +648,48 @@ async function startServer() {
     res.json({ session: serializeVaultSession(rec) });
   });
 
+  // Live SSE feed for stream-while-uploading downloads
+  app.get('/api/vault/sessions/:id/events', (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!isValidSessionId(id)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const rec = vaultSessions.get(id);
+    if (!rec || Date.now() >= rec.expiresAt) {
+      if (rec) void purgeVaultSession(id);
+      res.status(404).json({ error: 'Transfer session not found or expired.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    rec.sseSubscribers.add(res);
+    res.write(
+      `event: snapshot\ndata: ${JSON.stringify({
+        uploadedChunks: rec.driveBridge ? rec.totalChunks : rec.uploadedChunks.size,
+        totalChunks: rec.totalChunks,
+        presentChunkIndices: rec.driveBridge ? [] : Array.from(rec.uploadedChunks).sort((a, b) => a - b),
+        completed: rec.completed,
+      })}\n\n`
+    );
+
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15_000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      rec.sseSubscribers.delete(res);
+    });
+  });
+
   app.put('/api/vault/sessions/:id/chunks/:index', async (req: Request, res: Response) => {
     const id = req.params.id;
     const chunkIndex = Number(req.params.index);
@@ -482,6 +701,10 @@ async function startServer() {
     const rec = vaultSessions.get(id);
     if (!rec || Date.now() >= rec.expiresAt) {
       res.status(404).json({ error: 'Vault session not found or expired.' });
+      return;
+    }
+    if (rec.sourceType === 'drive-bridge') {
+      res.status(409).json({ error: 'Drive bridge sessions stream directly from Google Drive.' });
       return;
     }
     if (chunkIndex < 0 || chunkIndex >= rec.totalChunks) {
@@ -528,6 +751,22 @@ async function startServer() {
     rec.uploadedChunks.add(chunkIndex);
     if (rec.uploadedChunks.size === rec.totalChunks) {
       rec.completed = true;
+      if (rec.fileHash && !rec.encrypted) {
+        completedFingerprintMap.set(fingerprintKey(rec.fileHash, rec.fileSize), rec.id);
+      }
+    }
+
+    notifyVaultSubscribers(rec, 'chunk-ready', {
+      chunkIndex,
+      uploadedChunks: rec.uploadedChunks.size,
+      totalChunks: rec.totalChunks,
+      completed: rec.completed,
+    });
+    if (rec.completed) {
+      notifyVaultSubscribers(rec, 'completed', {
+        uploadedChunks: rec.uploadedChunks.size,
+        totalChunks: rec.totalChunks,
+      });
     }
 
     res.json({
@@ -552,9 +791,43 @@ async function startServer() {
       res.status(404).json({ error: 'Vault session not found or expired.' });
       return;
     }
+
+    if (rec.driveBridge) {
+      if (chunkIndex < 0 || chunkIndex >= rec.totalChunks) {
+        res.status(400).json({ error: 'Chunk index out of bounds.' });
+        return;
+      }
+      const start = chunkIndex * rec.chunkSize;
+      const endInclusive = Math.min(rec.fileSize, start + rec.chunkSize) - 1;
+      try {
+        const upstream = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rec.driveBridge.fileId)}?alt=media&supportsAllDrives=true`,
+          {
+            headers: {
+              Authorization: `Bearer ${rec.driveBridge.accessToken}`,
+              Range: `bytes=${start}-${endInclusive}`,
+            },
+          }
+        );
+        if (!upstream.ok || !upstream.body) {
+          res.status(upstream.status || 502).json({ error: 'Drive upstream range stream failed.' });
+          return;
+        }
+        res.setHeader('Content-Type', 'application/octet-stream');
+        const len = endInclusive - start + 1;
+        res.setHeader('Content-Length', String(len));
+        Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream).pipe(res);
+      } catch {
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'Failed to stream chunk from Google Drive.' });
+        }
+      }
+      return;
+    }
+
     const chunkPath = resolveVaultChunkPath(id, chunkIndex);
     if (!chunkPath || !fs.existsSync(chunkPath)) {
-      res.status(404).json({ error: 'Chunk not available.' });
+      res.status(404).json({ error: 'Chunk not available yet.' });
       return;
     }
 
@@ -593,30 +866,116 @@ async function startServer() {
       res.status(404).json({ error: 'Vault session not found or expired.' });
       return;
     }
-    if (!rec.completed) {
-      res.status(409).json({ error: 'Upload not yet finalized.' });
+    if (rec.encrypted) {
+      res.status(409).json({ error: 'Encrypted files must be decrypted client-side via Receive tab.' });
       return;
     }
 
+    const disposition = req.query.inline === '1' ? 'inline' : 'attachment';
+    const rangeHeader = req.header('range');
+    let start = 0;
+    let end = rec.fileSize - 1;
+    let isPartial = false;
+
+    if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+      const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/i, '').split('-');
+      if (rawStart === '' && rawEnd !== '') {
+        const suffix = Number(rawEnd);
+        if (Number.isFinite(suffix) && suffix > 0) {
+          start = Math.max(0, rec.fileSize - suffix);
+          isPartial = true;
+        }
+      } else {
+        const parsedStart = Number(rawStart || 0);
+        const parsedEnd = rawEnd ? Number(rawEnd) : rec.fileSize - 1;
+        if (Number.isFinite(parsedStart) && parsedStart >= 0 && parsedStart < rec.fileSize) {
+          start = parsedStart;
+          end = Math.min(rec.fileSize - 1, Number.isFinite(parsedEnd) ? parsedEnd : rec.fileSize - 1);
+          if (end < start) {
+            res.status(416).setHeader('Content-Range', `bytes */${rec.fileSize}`).end();
+            return;
+          }
+          isPartial = true;
+        }
+      }
+    }
+
+    const contentLen = end - start + 1;
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', rec.mimeType || 'application/octet-stream');
-    res.setHeader('Content-Disposition', `attachment; filename="${rec.fileName}"`);
+    res.setHeader('Content-Disposition', `${disposition}; filename="${rec.fileName}"`);
+    res.setHeader('Content-Length', String(contentLen));
+    if (isPartial) {
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${rec.fileSize}`);
+    }
+
+    if (rec.driveBridge) {
+      try {
+        const upstream = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rec.driveBridge.fileId)}?alt=media&supportsAllDrives=true`,
+          {
+            headers: {
+              Authorization: `Bearer ${rec.driveBridge.accessToken}`,
+              Range: `bytes=${start}-${end}`,
+            },
+          }
+        );
+        if (!upstream.ok || !upstream.body) {
+          if (!res.headersSent) {
+            res.status(upstream.status || 502).json({ error: 'Google Drive upstream stream failed.' });
+          }
+          return;
+        }
+        const stream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
+        req.on('close', () => stream.destroy());
+        stream.pipe(res);
+        stream.on('end', () => {
+          if (!isPartial || end === rec.fileSize - 1) {
+            rec.downloadCount += 1;
+            if (rec.burnAfterDownload && !isPartial) {
+              void purgeVaultSession(id);
+            }
+          }
+        });
+      } catch {
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'Failed to stream Google Drive file.' });
+        }
+      }
+      return;
+    }
+
+    if (!rec.completed) {
+      res.status(409).json({ error: 'Use parallel Receive tab to stream chunks live while upload is in progress.' });
+      return;
+    }
 
     try {
-      for (let i = 0; i < rec.totalChunks; i++) {
+      const startChunk = Math.floor(start / rec.chunkSize);
+      const endChunk = Math.floor(end / rec.chunkSize);
+      for (let i = startChunk; i <= endChunk; i++) {
+        if (req.destroyed || res.destroyed) return;
         const chunkPath = resolveVaultChunkPath(id, i);
         if (!chunkPath || !fs.existsSync(chunkPath)) {
           res.destroy(new Error('Missing chunk during assembly'));
           return;
         }
         const buf = await fs.promises.readFile(chunkPath);
-        if (!res.write(buf)) {
+        const chunkOffsetStart = i * rec.chunkSize;
+        const sliceFrom = Math.max(0, start - chunkOffsetStart);
+        const sliceTo = Math.min(buf.length, end - chunkOffsetStart + 1);
+        const out = sliceFrom === 0 && sliceTo === buf.length ? buf : buf.subarray(sliceFrom, sliceTo);
+        if (!res.write(out)) {
           await new Promise<void>((resolve) => res.once('drain', resolve));
         }
       }
       res.end();
-      rec.downloadCount += 1;
-      if (rec.burnAfterDownload) {
-        await purgeVaultSession(id);
+      if (!isPartial || end === rec.fileSize - 1) {
+        rec.downloadCount += 1;
+        if (rec.burnAfterDownload && !isPartial) {
+          await purgeVaultSession(id);
+        }
       }
     } catch {
       if (!res.headersSent) {

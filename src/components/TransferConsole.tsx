@@ -35,6 +35,7 @@ import {
 import { formatBytes, formatCountdown, formatDuration } from '../utils/format';
 import {
   getDriveAccessToken,
+  getDriveStreamSource,
   isSafeExternalUrl,
   signInWithGoogleDrive,
   uploadBlobToGoogleDrive,
@@ -42,6 +43,7 @@ import {
 } from '../utils/googleDriveAuth';
 import { clearSessionStorage, forgetLibraryEntry, listLibrary, type LibraryEntry } from '../utils/idb';
 import {
+  createDriveBridgeSession,
   downloadFileFromVault,
   uploadFileToVault,
   type SaveFileHandleLike,
@@ -74,13 +76,13 @@ function resolveChunkSize(setting: ChunkSetting, fileSize: number, mode: Transfe
 function baseChunkSize(setting: ChunkSetting, fileSize: number, mode: TransferMode): number {
   if (typeof setting === 'number') return setting;
   if (mode === 'vault') {
-    if (fileSize > 4 * 1024 * 1024 * 1024) return 12 * 1024 * 1024;
-    if (fileSize > 512 * 1024 * 1024) return 8 * 1024 * 1024;
+    if (fileSize > 1024 * 1024 * 1024) return 16 * 1024 * 1024;
+    if (fileSize > 256 * 1024 * 1024) return 8 * 1024 * 1024;
     if (fileSize > 64 * 1024 * 1024) return 4 * 1024 * 1024;
     return 1048576;
   }
-  if (fileSize > 1024 * 1024 * 1024) return 2 * 1024 * 1024;
-  if (fileSize > 64 * 1024 * 1024) return 1048576;
+  if (fileSize > 1024 * 1024 * 1024) return 8 * 1024 * 1024;
+  if (fileSize > 64 * 1024 * 1024) return 4 * 1024 * 1024;
   return 524288;
 }
 
@@ -156,7 +158,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [mode, setMode] = useState<TransferMode>('p2p');
-  const [parallelLanes, setParallelLanes] = useState<number>(4);
+  const [parallelLanes, setParallelLanes] = useState<number>(8);
   const [chunkSetting, setChunkSetting] = useState<ChunkSetting>('auto');
   const [e2eeEnabled, setE2eeEnabled] = useState<boolean>(true);
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
@@ -226,6 +228,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [driveSaveError, setDriveSaveError] = useState<string | null>(null);
   const [driveSavedItem, setDriveSavedItem] = useState<DriveFileItem | null>(null);
   const [savedToDisk, setSavedToDisk] = useState<boolean>(false);
+  const [directDownloadUrl, setDirectDownloadUrl] = useState<string | null>(null);
   const [streamDirectToDisk, setStreamDirectToDisk] = useState<boolean>(false);
   const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null);
   const [previewChunkCount, setPreviewChunkCount] = useState<number>(0);
@@ -396,9 +399,15 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     [chunkSetting, selectedFile, mode]
   );
 
+  const selectedDriveSource = useMemo(
+    () => getDriveStreamSource(selectedFile),
+    [selectedFile]
+  );
+
   const vaultExceedsCapacity = Boolean(
     mode === 'vault' &&
       selectedFile &&
+      !selectedDriveSource &&
       vaultCapacity &&
       vaultCapacity.freeBytes > 0 &&
       selectedFile.size > vaultCapacity.usableBytes
@@ -408,20 +417,26 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     if (!selectedFile) return;
     resetSender();
     setSendStatus('preparing');
-    setSendDetail('Computing file fingerprint and preparing segments');
+    setSendDetail(
+      mode === 'vault' && selectedDriveSource
+        ? 'Creating instant Google Drive Cloud Bridge link'
+        : 'Computing file fingerprint and preparing segments'
+    );
 
     try {
       const sessionId = generateSessionId();
       const effectiveChunkSize = resolveChunkSize(chunkSetting, selectedFile.size, mode);
       const { digest } = await computeFileFingerprint(selectedFile);
       const totalChunks = Math.max(1, Math.ceil(selectedFile.size / effectiveChunkSize));
+      const isDriveBridge = mode === 'vault' && Boolean(selectedDriveSource);
+      const useEncrypted = isDriveBridge ? false : e2eeEnabled;
 
       let encKey: CryptoKey | null = null;
       let exportedKey: string | null = null;
       let ivPrefix: Uint8Array | null = null;
       let ivBase: string | undefined;
 
-      if (e2eeEnabled) {
+      if (useEncrypted) {
         const generated = await generateEncryptionKey();
         encKey = generated.key;
         exportedKey = generated.exported;
@@ -437,7 +452,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         chunkSize: effectiveChunkSize,
         totalChunks,
         fileHash: digest,
-        encrypted: e2eeEnabled,
+        encrypted: useEncrypted,
         ivBase,
         parallelLanes,
         createdAt: Date.now(),
@@ -500,11 +515,43 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         );
         senderEngineRef.current = engine;
         engine.start();
+      } else if (selectedDriveSource) {
+        const token = getDriveAccessToken() || selectedDriveSource.accessToken;
+        if (!token) {
+          throw new Error('Google Drive session expired. Please reconnect in the Google Drive tab.');
+        }
+        await createDriveBridgeSession({
+          sessionId,
+          fileId: selectedDriveSource.fileId,
+          accessToken: token,
+          fileName: selectedFile.name,
+          fileSize: selectedFile.size,
+          mimeType: selectedFile.type || 'application/octet-stream',
+          chunkSize: effectiveChunkSize,
+          fileHash: digest,
+          ttlSeconds,
+          burnAfterDownload,
+        });
+
+        setSendProgress((prev) => ({
+          ...prev,
+          completedChunks: totalChunks,
+          bytesTransferred: selectedFile.size,
+          verifiedChunks: totalChunks,
+          etaSeconds: 0,
+        }));
+        setSendStatus('completed');
+        setSendDetail(
+          'Instant Drive Cloud Bridge ready (0s upload, 0 GB server disk) — share link works immediately'
+        );
+        void fetchVaultSessions();
       } else {
         const controller = new AbortController();
         vaultUploadAbortRef.current = controller;
         setSendStatus('transferring');
-        setSendDetail(`Uploading ${parallelLanes} encrypted lanes in background worker`);
+        setSendDetail(
+          `Streaming ${parallelLanes} parallel lanes — recipient can start downloading immediately`
+        );
 
         await uploadFileToVault({
           sessionId,
@@ -512,7 +559,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           chunkSize: effectiveChunkSize,
           parallelLanes,
           fileHash: digest,
-          encrypted: e2eeEnabled,
+          encrypted: useEncrypted,
           encryptionKey: encKey,
           exportedKey,
           ivPrefix,
@@ -545,10 +592,11 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     receiverEngineRef.current = null;
     vaultDownloadAbortRef.current?.abort();
     vaultDownloadAbortRef.current = null;
-    if (receivedBlobUrl) URL.revokeObjectURL(receivedBlobUrl);
-    if (previewMediaUrl) URL.revokeObjectURL(previewMediaUrl);
+    if (receivedBlobUrl && receivedBlobUrl.startsWith('blob:')) URL.revokeObjectURL(receivedBlobUrl);
+    if (previewMediaUrl && previewMediaUrl.startsWith('blob:')) URL.revokeObjectURL(previewMediaUrl);
     setReceivedBlobUrl(null);
     setReceivedBlob(null);
+    setDirectDownloadUrl(null);
     setConfirmSaveToDrive(false);
     setDriveSaving(false);
     setDriveSaveProgress(null);
@@ -682,7 +730,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         const result = await downloadFileFromVault({
           sessionId: sid,
           keyBase64Url: key,
-          parallelLanes: 6,
+          parallelLanes: 8,
           saveFileHandle: pickedHandle,
           signal: controller.signal,
           onSession: (s) => {
@@ -695,14 +743,18 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               totalChunks: s.totalChunks,
               fileHash: s.fileHash,
               encrypted: s.encrypted,
-              parallelLanes: 6,
+              parallelLanes: 8,
               createdAt: s.createdAt,
             });
             setReceiveStatus('transferring');
             setReceiveDetail(
-              pickedHandle
-                ? 'Streaming & decrypting verified segments directly to disk'
-                : 'Downloading and decrypting chunks in parallel'
+              s.sourceType === 'drive-bridge' && !pickedHandle
+                ? 'Preparing instant Google Drive stream'
+                : pickedHandle
+                  ? 'Streaming & decrypting verified segments directly to disk'
+                  : s.completed
+                    ? 'Downloading verified chunks in parallel'
+                    : 'Live streaming chunks in real time while sender uploads'
             );
           },
           onProgress: (info) =>
@@ -713,7 +765,29 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             }),
         });
 
-        if (result.savedToDisk) {
+        if (result.directDownloadUrl) {
+          setDirectDownloadUrl(result.directDownloadUrl);
+          if (
+            result.session.mimeType.startsWith('video/') ||
+            result.session.mimeType.startsWith('audio/') ||
+            result.session.mimeType.startsWith('image/')
+          ) {
+            setPreviewMediaUrl(`${result.directDownloadUrl}?inline=1`);
+          }
+          setReceiveProgress({
+            completedChunks: result.session.totalChunks,
+            totalChunks: result.session.totalChunks,
+            bytesTransferred: result.session.fileSize,
+            totalBytes: result.session.fileSize,
+            throughputMbps: 0,
+            etaSeconds: 0,
+            lanes: [],
+            verifiedChunks: result.session.totalChunks,
+            retriedChunks: 0,
+          });
+          setReceiveStatus('completed');
+          setReceiveDetail('Instant Google Drive Cloud Bridge ready — stream or download directly to your device');
+        } else if (result.savedToDisk) {
           setSavedToDisk(true);
           setReceiveStatus('completed');
           setReceiveDetail('Verified file streamed directly to disk');
@@ -1053,9 +1127,10 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   >
                     <option value={1}>1 lane (Sequential)</option>
                     <option value={2}>2 parallel lanes</option>
-                    <option value={4}>4 parallel lanes (Recommended P2P)</option>
-                    <option value={6}>6 parallel lanes (Optimal Vault)</option>
-                    <option value={8}>8 parallel lanes (High-bandwidth)</option>
+                    <option value={4}>4 parallel lanes</option>
+                    <option value={6}>6 parallel lanes</option>
+                    <option value={8}>8 parallel lanes (Recommended)</option>
+                    <option value={12}>12 parallel lanes (Max throughput)</option>
                   </select>
                 </div>
 
@@ -1077,26 +1152,37 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     </option>
                     <option value={524288}>512 KB segments</option>
                     <option value={1048576}>1 MB segments</option>
-                    <option value={4194304}>4 MB segments (Fast Vault)</option>
-                    <option value={8388608}>8 MB segments (Multi-GB Vault)</option>
-                    <option value={12582912}>12 MB segments (Max Vault speed)</option>
+                    <option value={4194304}>4 MB segments (Fast P2P)</option>
+                    <option value={8388608}>8 MB segments (Multi-GB)</option>
+                    <option value={16777216}>16 MB segments (Max Vault speed)</option>
                   </select>
                 </div>
               </div>
 
+              {selectedDriveSource && (
+                <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs leading-relaxed text-blue-900 dark:border-blue-900/70 dark:bg-blue-950/40 dark:text-blue-200">
+                  Google Drive file detected:{' '}
+                  <span className="font-semibold">Temporary Vault</span> issues an{' '}
+                  <span className="font-semibold">Instant Drive Cloud Bridge</span> link in under a second with zero local upload and zero server disk usage; switch to{' '}
+                  <span className="font-semibold">Direct P2P</span> if you need browser-to-browser AES-GCM encryption.
+                </div>
+              )}
+
               {/* Security & Retention */}
-              <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-5 dark:border-slate-800">
-                <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300">
-                  <input
-                    type="checkbox"
-                    checked={e2eeEnabled}
-                    disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
-                    onChange={(e) => setE2eeEnabled(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 accent-blue-700 dark:border-slate-600 dark:accent-blue-500"
-                  />
-                  <span>End-to-end encrypt chunks (AES-GCM-256, key stays in URL fragment)</span>
-                </label>
-              </div>
+              {!(mode === 'vault' && selectedDriveSource) && (
+                <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-5 dark:border-slate-800">
+                  <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={e2eeEnabled}
+                      disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
+                      onChange={(e) => setE2eeEnabled(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 accent-blue-700 dark:border-slate-600 dark:accent-blue-500"
+                    />
+                    <span>End-to-end encrypt chunks (AES-GCM-256, key stays in URL fragment)</span>
+                  </label>
+                </div>
+              )}
 
               {mode === 'vault' && (
                 <div className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-5 sm:grid-cols-2 dark:border-slate-800">
@@ -1171,7 +1257,11 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   >
                     <Upload className="h-4 w-4" />
                     <span>
-                      {mode === 'p2p' ? 'Create Direct Transfer Link' : 'Upload to Temporary Vault'}
+                      {mode === 'p2p'
+                        ? 'Create Instant P2P Link'
+                        : selectedDriveSource
+                          ? 'Create Instant Cloud Link (0s upload)'
+                          : 'Upload & Stream to Vault'}
                     </span>
                   </button>
                 )}
@@ -1677,16 +1767,28 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   </div>
                 </div>
 
-                {(receivedBlobUrl || savedToDisk) && (
+                {(receivedBlobUrl || savedToDisk || directDownloadUrl) && (
                   <div className="border-t border-slate-200 pt-5 dark:border-slate-800">
                     <div className="mb-3 flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-400">
                       <CheckCircle2 className="h-4 w-4" />
                       <span>
-                        {savedToDisk
-                          ? 'All segments verified lossless and written directly to disk'
-                          : 'All segments verified lossless'}
+                        {directDownloadUrl
+                          ? 'Cloud bridge active — stream directly to your device'
+                          : savedToDisk
+                            ? 'All segments verified lossless and written directly to disk'
+                            : 'All segments verified lossless'}
                       </span>
                     </div>
+                    {directDownloadUrl && (
+                      <a
+                        href={directDownloadUrl}
+                        download={receiveManifest.fileName}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
+                      >
+                        <Download className="h-4 w-4" />
+                        <span>Download Directly ({formatBytes(receiveManifest.fileSize)})</span>
+                      </a>
+                    )}
                     {receivedBlobUrl && (
                       <div className="space-y-2.5">
                         <a
@@ -1883,6 +1985,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           onSendFileFromDrive={(file) => {
             resetSender();
             handleSelectFile(file);
+            if (getDriveStreamSource(file)) {
+              setMode('vault');
+            }
             switchTab('send');
           }}
         />

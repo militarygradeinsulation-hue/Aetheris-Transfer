@@ -40,13 +40,16 @@ export interface VaultSessionSummary {
   chunkSize: number;
   totalChunks: number;
   uploadedChunks: number;
+  presentChunkIndices?: number[];
   fileHash: string;
   encrypted: boolean;
+  ivBase?: string;
   burnAfterDownload: boolean;
   downloadCount: number;
   createdAt: number;
   expiresAt: number;
   completed: boolean;
+  sourceType?: 'disk' | 'drive-bridge';
 }
 
 export interface EcosystemAppSpec {

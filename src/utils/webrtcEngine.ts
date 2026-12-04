@@ -72,8 +72,8 @@ const WEBRTC_MAX_SLICE_BYTES = 256 * 1024;
 // Per-lane send buffer. Chrome closes a channel above 16 MB buffered, so stay well below.
 const WEBRTC_HIGH_WATER_MARK = 8 * 1024 * 1024;
 const WEBRTC_LOW_WATER_MARK = 2 * 1024 * 1024;
-const WS_HIGH_WATER_MARK = 8 * 1024 * 1024;
-const WEBRTC_CONNECT_TIMEOUT_MS = 3500;
+const WS_HIGH_WATER_MARK = 24 * 1024 * 1024;
+const WEBRTC_CONNECT_TIMEOUT_MS = 2800;
 const WS_FALLBACK_TIMEOUT_MS = 800;
 
 interface PreparedChunk {
@@ -582,7 +582,7 @@ export class P2PSenderEngine {
 
     this.dataLanes = [];
     for (let i = 0; i < this.manifest.parallelLanes; i++) {
-      const dc = pc.createDataChannel(`aetheris-lane-${i}`, { ordered: true });
+      const dc = pc.createDataChannel(`aetheris-lane-${i}`, { ordered: false });
       dc.binaryType = 'arraybuffer';
       dc.bufferedAmountLowThreshold = WEBRTC_LOW_WATER_MARK;
       this.dataLanes.push(dc);
@@ -946,23 +946,36 @@ export class P2PSenderEngine {
   private async runWsRelayWorker(): Promise<boolean> {
     if (!this.signaling.isWsOpen) return false;
 
-    while (!this.paused && !this.cancelled && this.pendingQueue.length > 0) {
-      if (!this.signaling.isWsOpen) return false;
+    const takeNext = (): Promise<PreparedChunk> | null => {
+      const idx = this.pendingQueue.shift();
+      return idx === undefined ? null : this.prepareChunk(idx);
+    };
 
-      const ws = this.signaling.ws!;
-      if (ws.bufferedAmount > WS_HIGH_WATER_MARK) {
-        await yieldWithoutThrottle();
-        continue;
+    let nextPrep = takeNext();
+    let sentBatch = 0;
+
+    while (nextPrep && !this.paused && !this.cancelled) {
+      if (!this.signaling.isWsOpen) {
+        const pending = await nextPrep.catch(() => null);
+        if (pending) this.pendingQueue.unshift(pending.chunkIndex);
+        return false;
       }
 
-      const chunkIndex = this.pendingQueue.shift();
-      if (chunkIndex === undefined) break;
+      const ws = this.signaling.ws!;
+      while (ws.bufferedAmount > WS_HIGH_WATER_MARK) {
+        if (!this.signaling.isWsOpen || this.paused || this.cancelled) {
+          const pending = await nextPrep.catch(() => null);
+          if (pending) this.pendingQueue.unshift(pending.chunkIndex);
+          return false;
+        }
+        await yieldWithoutThrottle();
+      }
 
-      const prepared = await this.prepareChunk(chunkIndex);
-      const plainBuf = { byteLength: prepared.plainLen };
+      const prepared = await nextPrep;
+      nextPrep = takeNext();
 
       const frame = encodeSliceFrame(
-        chunkIndex,
+        prepared.chunkIndex,
         0,
         1,
         prepared.plainHash,
@@ -971,21 +984,32 @@ export class P2PSenderEngine {
         prepared.codecFlags
       );
       if (!this.signaling.sendBinary(frame)) {
-        this.pendingQueue.unshift(chunkIndex);
+        this.pendingQueue.unshift(prepared.chunkIndex);
+        const pending = nextPrep ? await nextPrep.catch(() => null) : null;
+        if (pending) this.pendingQueue.unshift(pending.chunkIndex);
         return false;
       }
 
-      this.sentChunkSet.add(chunkIndex);
-      this.bytesSent += plainBuf.byteLength;
+      this.sentChunkSet.add(prepared.chunkIndex);
+      this.bytesSent += prepared.plainLen;
       const metric = this.laneMetrics[0];
       if (metric) {
-        metric.bytesTransferred += plainBuf.byteLength;
-        metric.activeChunk = chunkIndex;
+        metric.bytesTransferred += prepared.plainLen;
+        metric.activeChunk = prepared.chunkIndex;
         const totalElapsed = Math.max(0.05, (performance.now() - this.startTime) / 1000);
         metric.throughputMbps = (metric.bytesTransferred * 8) / (totalElapsed * 1_000_000);
       }
       this.emitProgress();
-      await yieldWithoutThrottle();
+
+      sentBatch += 1;
+      if (sentBatch % 8 === 0) {
+        await yieldWithoutThrottle();
+      }
+    }
+
+    if (nextPrep) {
+      const pending = await nextPrep.catch(() => null);
+      if (pending) this.pendingQueue.unshift(pending.chunkIndex);
     }
 
     return true;
@@ -1554,7 +1578,7 @@ export class P2PReceiverEngine {
 
     try {
       const worker = this.ensureWorker();
-      const concurrency = Math.max(1, Math.min(6, this.manifest.parallelLanes || 4));
+      const concurrency = Math.max(1, Math.min(12, this.manifest.parallelLanes || 8));
       const streamToDisk = Boolean(this.saveWritable);
 
       const runners = Array.from({ length: concurrency }, async (_, laneIdx) => {

@@ -238,7 +238,7 @@ self.onmessage = async (event: MessageEvent) => {
         if (!presentSet.has(i)) queue.push(i);
       }
 
-      const laneCount = Math.max(1, Math.min(8, parallelLanes));
+      const laneCount = Math.max(1, Math.min(12, parallelLanes));
       let completedChunks = presentSet.size;
       let bytesTransferred = Math.min(fileSize, completedChunks * chunkSize);
       const startTime = performance.now();
@@ -324,7 +324,11 @@ self.onmessage = async (event: MessageEvent) => {
         laneMetrics[laneId].activeChunk = null;
       });
 
-      await Promise.all(workers);
+      if (queue.length === 0) {
+        emit(true);
+      } else {
+        await Promise.all(workers);
+      }
 
       const finalRes = await fetch(`/api/vault/sessions/${sessionId}`, { signal: controller.signal });
       const finalJson = await finalRes.json();
@@ -343,12 +347,20 @@ self.onmessage = async (event: MessageEvent) => {
         throw new Error(err.error || 'Vault session unavailable.');
       }
       const { session } = (await metaRes.json()) as {
-        session: VaultSessionSummary & { ivBase?: string };
+        session: VaultSessionSummary & { ivBase?: string; presentChunkIndices?: number[] };
       };
       self.postMessage({ type: 'vault-session', session });
 
-      if (!session.completed) {
-        throw new Error('Sender is still uploading chunks to the temporary vault. Try again shortly.');
+      if (!streamToDisk && session.sourceType === 'drive-bridge' && !session.encrypted) {
+        self.postMessage({
+          type: 'vault-download-done',
+          blob: null,
+          session,
+          previewBlob: null,
+          savedToDisk: false,
+          directBridge: true,
+        });
+        return;
       }
 
       const decKey = session.encrypted && keyBase64Url ? await importEncryptionKey(keyBase64Url) : null;
@@ -372,12 +384,131 @@ self.onmessage = async (event: MessageEvent) => {
           );
         }
       }
+
       const queue: number[] = [];
-      for (let i = 0; i < session.totalChunks; i++) {
-        if (!alreadySaved.has(i)) queue.push(i);
+      const enqueuedOrSaved = new Set<number>(alreadySaved);
+      let serverCompleted = Boolean(session.completed || session.sourceType === 'drive-bridge');
+      let waiters: Array<() => void> = [];
+
+      const wakeWaiters = () => {
+        const list = waiters;
+        waiters = [];
+        for (const fn of list) fn();
+      };
+
+      const enqueueChunk = (idx: number) => {
+        if (idx >= 0 && idx < session.totalChunks && !enqueuedOrSaved.has(idx)) {
+          enqueuedOrSaved.add(idx);
+          queue.push(idx);
+          wakeWaiters();
+        }
+      };
+
+      if (serverCompleted) {
+        for (let i = 0; i < session.totalChunks; i++) {
+          enqueueChunk(i);
+        }
+      } else if (Array.isArray(session.presentChunkIndices)) {
+        for (const idx of session.presentChunkIndices) {
+          enqueueChunk(idx);
+        }
       }
 
-      const laneCount = Math.max(1, Math.min(8, parallelLanes));
+      let liveEventSource: EventSource | null = null;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+      const syncFromSessionSnapshot = async () => {
+        try {
+          const r = await fetch(`/api/vault/sessions/${session.id}`, { signal: controller.signal });
+          if (!r.ok) return;
+          const json = (await r.json()) as {
+            session: VaultSessionSummary & { presentChunkIndices?: number[] };
+          };
+          if (Array.isArray(json.session.presentChunkIndices)) {
+            for (const idx of json.session.presentChunkIndices) enqueueChunk(idx);
+          }
+          if (json.session.completed) {
+            serverCompleted = true;
+            for (let i = 0; i < session.totalChunks; i++) enqueueChunk(i);
+            wakeWaiters();
+          }
+        } catch {
+          // ignore transient poll failures while upload is active
+        }
+      };
+
+      if (!serverCompleted) {
+        if (typeof EventSource !== 'undefined') {
+          liveEventSource = new EventSource(`/api/vault/sessions/${session.id}/events`);
+          liveEventSource.addEventListener('snapshot', (ev) => {
+            try {
+              const data = JSON.parse((ev as MessageEvent).data) as {
+                presentChunkIndices?: number[];
+                completed?: boolean;
+              };
+              if (Array.isArray(data.presentChunkIndices)) {
+                for (const idx of data.presentChunkIndices) enqueueChunk(idx);
+              }
+              if (data.completed) {
+                serverCompleted = true;
+                for (let i = 0; i < session.totalChunks; i++) enqueueChunk(i);
+                wakeWaiters();
+              }
+            } catch {
+              // ignore malformed SSE
+            }
+          });
+          liveEventSource.addEventListener('chunk-ready', (ev) => {
+            try {
+              const data = JSON.parse((ev as MessageEvent).data) as {
+                chunkIndex?: number;
+                completed?: boolean;
+              };
+              if (typeof data.chunkIndex === 'number') {
+                enqueueChunk(data.chunkIndex);
+              }
+              if (data.completed) {
+                serverCompleted = true;
+                for (let i = 0; i < session.totalChunks; i++) enqueueChunk(i);
+                wakeWaiters();
+              }
+            } catch {
+              // ignore malformed SSE
+            }
+          });
+          liveEventSource.addEventListener('completed', () => {
+            serverCompleted = true;
+            for (let i = 0; i < session.totalChunks; i++) enqueueChunk(i);
+            wakeWaiters();
+          });
+        }
+        pollTimer = setInterval(() => {
+          if (!serverCompleted && !controller.signal.aborted) {
+            void syncFromSessionSnapshot();
+          }
+        }, 1500);
+      }
+
+      const nextChunkToDownload = async (): Promise<number | null> => {
+        while (true) {
+          if (controller.signal.aborted) throw new Error('Download aborted.');
+          const idx = queue.shift();
+          if (idx !== undefined) return idx;
+          if (serverCompleted && enqueuedOrSaved.size >= session.totalChunks) {
+            return null;
+          }
+          await new Promise<void>((resolve) => {
+            const onAbort = () => resolve();
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+            waiters.push(() => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve();
+            });
+          });
+        }
+      };
+
+      const laneCount = Math.max(1, Math.min(12, parallelLanes));
       let completedChunks = alreadySaved.size;
       let bytesTransferred = Math.min(session.fileSize, completedChunks * session.chunkSize);
       const startTime = performance.now();
@@ -391,10 +522,10 @@ self.onmessage = async (event: MessageEvent) => {
       let lastEmit = 0;
 
       const workers = Array.from({ length: laneCount }, async (_, laneId) => {
-        while (queue.length > 0) {
+        while (true) {
+          const chunkIndex = await nextChunkToDownload();
+          if (chunkIndex === null) break;
           if (controller.signal.aborted) throw new Error('Download aborted.');
-          const chunkIndex = queue.shift();
-          if (chunkIndex === undefined) break;
 
           laneMetrics[laneId].activeChunk = chunkIndex;
           const chunkRes = await fetch(`/api/vault/sessions/${session.id}/chunks/${chunkIndex}`, {
@@ -457,7 +588,12 @@ self.onmessage = async (event: MessageEvent) => {
         laneMetrics[laneId].activeChunk = null;
       });
 
-      await Promise.all(workers);
+      try {
+        await Promise.all(workers);
+      } finally {
+        liveEventSource?.close();
+        if (pollTimer) clearInterval(pollTimer);
+      }
 
       if (streamToDisk) {
         await fetch(`/api/vault/sessions/${session.id}/downloaded`, { method: 'POST' }).catch(() => {});
@@ -525,7 +661,7 @@ self.onmessage = async (event: MessageEvent) => {
       const encKey = encrypted && exportedKey ? await importEncryptionKey(exportedKey) : null;
       const ivPrefix = encrypted && ivBase ? base64UrlToUint8Array(ivBase) : null;
       const queue = [...pendingChunks];
-      const concurrency = Math.max(1, Math.min(8, parallelLanes));
+      const concurrency = Math.max(1, Math.min(12, parallelLanes));
 
       const workers = Array.from({ length: concurrency }, async (_, laneId) => {
         while (queue.length > 0) {
@@ -550,7 +686,7 @@ self.onmessage = async (event: MessageEvent) => {
           const frame = encodeRelayFrame(chunkIndex, plainHash, isEncrypted, new Uint8Array(wirePayload));
 
           let uploaded = false;
-          for (let attempt = 0; attempt < 30; attempt++) {
+          for (let attempt = 0; attempt < 40; attempt++) {
             if (controller.signal.aborted) return;
             const res = await fetch(`/api/rooms/${sessionId}/relay-chunk/${chunkIndex}`, {
               method: 'PUT',
@@ -566,7 +702,7 @@ self.onmessage = async (event: MessageEvent) => {
               break;
             }
             if (res.status === 429) {
-              await new Promise((r) => setTimeout(r, 80));
+              await new Promise((r) => setTimeout(r, 25));
               continue;
             }
             throw new Error(`HTTP relay chunk ${chunkIndex} failed (${res.status})`);

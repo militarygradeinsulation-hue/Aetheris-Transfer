@@ -85,6 +85,44 @@ export async function uploadFileToVault(opts: VaultUploadOptions): Promise<Vault
   });
 }
 
+export async function createDriveBridgeSession(opts: {
+  sessionId: string;
+  fileId: string;
+  accessToken: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  chunkSize: number;
+  fileHash: string;
+  ttlSeconds: number;
+  burnAfterDownload: boolean;
+}): Promise<VaultSessionSummary> {
+  const res = await fetch('/api/vault/drive-bridge', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${opts.accessToken}`,
+    },
+    body: JSON.stringify({
+      id: opts.sessionId,
+      fileId: opts.fileId,
+      fileName: opts.fileName,
+      fileSize: opts.fileSize,
+      mimeType: opts.mimeType || 'application/octet-stream',
+      chunkSize: opts.chunkSize,
+      fileHash: opts.fileHash,
+      ttlSeconds: opts.ttlSeconds,
+      burnAfterDownload: opts.burnAfterDownload,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Failed to create Drive cloud bridge.' }));
+    throw new Error(err.error || 'Failed to create Drive cloud bridge.');
+  }
+  const json = (await res.json()) as { session: VaultSessionSummary };
+  return json.session;
+}
+
 export interface SaveFileWritable {
   write: (data: { type: 'write'; position: number; data: ArrayBuffer | Uint8Array }) => Promise<void>;
   close: () => Promise<void>;
@@ -116,6 +154,7 @@ export async function downloadFileFromVault(opts: {
   session: VaultSessionSummary;
   previewUrl: string | null;
   savedToDisk?: boolean;
+  directDownloadUrl?: string | null;
 }> {
   const writable = opts.saveFileHandle ? await opts.saveFileHandle.createWritable() : null;
 
@@ -166,11 +205,16 @@ export async function downloadFileFromVault(opts: {
             opts.signal.removeEventListener('abort', onAbort);
             worker.terminate();
             const previewBlob = msg.previewBlob as Blob | null;
+            const sess = msg.session as VaultSessionSummary;
+            const directDownloadUrl = msg.directBridge
+              ? `/api/vault/sessions/${encodeURIComponent(sess.id)}/download`
+              : null;
             resolve({
               blob: (msg.blob as Blob | null) ?? null,
-              session: msg.session as VaultSessionSummary,
+              session: sess,
               previewUrl: previewBlob ? URL.createObjectURL(previewBlob) : null,
               savedToDisk: Boolean(msg.savedToDisk),
+              directDownloadUrl,
             });
           })
           .catch((err) => {
