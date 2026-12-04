@@ -4,6 +4,7 @@ import {
   decryptChunk,
   encryptChunk,
   importEncryptionKey,
+  normalizeKeyString,
 } from './crypto';
 import { getLibraryEntry, getManifest, saveManifest } from './idb';
 import {
@@ -107,6 +108,7 @@ export interface EngineCallbacks {
     retriedChunks: number;
   }) => void;
   onManifest?: (manifest: FileManifest) => void;
+  onMissingKey?: (manifest: FileManifest) => void;
   onComplete?: (result: { blob?: Blob; verified: boolean; savedToDisk?: boolean }) => void;
   onError: (message: string) => void;
 }
@@ -1144,6 +1146,7 @@ export class P2PReceiverEngine {
   private worker: Worker | null = null;
   private httpFetchQueue: number[] = [];
   private httpFetching = false;
+  private pendingManifestAwaitingKey: FileManifest | null = null;
   private diskWriteChain: Promise<void> = Promise.resolve();
   private wakeLock: { release: () => Promise<void> } | null = null;
 
@@ -1153,6 +1156,7 @@ export class P2PReceiverEngine {
     private callbacks: EngineCallbacks,
     private saveWritable: SaveFileWritable | null = null
   ) {
+    this.keyBase64Url = normalizeKeyString(keyBase64Url);
     this.signaling = new DualSignalingClient(sessionId, 'receiver', {
       onChannelChange: (ch) => this.callbacks.onSignalingChange?.(ch),
       onJson: (msg) => this.handleSignalingMessage(msg),
@@ -1163,7 +1167,12 @@ export class P2PReceiverEngine {
 
   public async start(): Promise<void> {
     if (this.keyBase64Url) {
-      this.decryptionKey = await importEncryptionKey(this.keyBase64Url);
+      try {
+        this.decryptionKey = await importEncryptionKey(this.keyBase64Url);
+      } catch {
+        this.decryptionKey = null;
+        this.callbacks.onError('Invalid decryption key in transfer link (#fragment).');
+      }
     }
 
     const savedManifest = await getManifest(this.sessionId);
@@ -1174,6 +1183,20 @@ export class P2PReceiverEngine {
 
     this.callbacks.onStatus('connecting', 'Joining transfer room');
     this.signaling.connect();
+  }
+
+  public async supplyDecryptionKey(rawKey: string): Promise<void> {
+    const normalized = normalizeKeyString(rawKey);
+    if (!normalized) {
+      throw new Error('Enter a valid decryption key.');
+    }
+    this.decryptionKey = await importEncryptionKey(normalized);
+    this.keyBase64Url = normalized;
+    if (this.pendingManifestAwaitingKey) {
+      const m = this.pendingManifestAwaitingKey;
+      this.pendingManifestAwaitingKey = null;
+      await this.continueWithManifest(m);
+    }
   }
 
   private async handleWsBinary(buf: ArrayBuffer): Promise<void> {
@@ -1296,61 +1319,69 @@ export class P2PReceiverEngine {
     }
   }
 
+  private async continueWithManifest(manifest: FileManifest): Promise<void> {
+    this.manifest = manifest;
+    await saveManifest(manifest);
+    this.callbacks.onManifest?.(manifest);
+
+    if (manifest.encrypted && manifest.ivBase) {
+      this.ivPrefix = base64UrlToUint8Array(manifest.ivBase);
+      if (!this.decryptionKey) {
+        this.pendingManifestAwaitingKey = manifest;
+        this.callbacks.onStatus('paused', 'Waiting for decryption key to unlock file');
+        this.callbacks.onMissingKey?.(manifest);
+        this.callbacks.onError('Missing decryption key in transfer link (#fragment). Paste the key from the sender below to unlock.');
+        return;
+      }
+    }
+    this.pendingManifestAwaitingKey = null;
+
+    const alreadyReceived = this.saveWritable
+      ? []
+      : await getReceivedChunkIndices(manifest.sessionId);
+    if (!this.saveWritable) {
+      try {
+        await ensureCapacity(Math.max(0, manifest.fileSize - alreadyReceived.length * manifest.chunkSize));
+      } catch (err) {
+        this.callbacks.onError(err instanceof Error ? err.message : 'Not enough storage.');
+        return;
+      }
+    }
+    this.verifiedSet = new Set(alreadyReceived);
+    this.bytesReceived = Math.min(manifest.fileSize, alreadyReceived.length * manifest.chunkSize);
+    this.startTime = performance.now();
+
+    const statusDetail =
+      this.transport === 'webrtc'
+        ? `Receiving direct over ${manifest.parallelLanes} parallel WebRTC lanes`
+        : this.transport === 'ws-relay'
+          ? 'Receiving over encrypted WebSocket relay tunnel'
+          : 'Receiving in background worker over encrypted HTTPS relay';
+    this.callbacks.onStatus('transferring', statusDetail);
+    void acquireWakeLock().then((wl) => {
+      this.wakeLock = wl;
+    });
+
+    this.baseRef = await this.resolveBase(manifest);
+    if (this.baseRef && manifest.totalChunks > 0 && alreadyReceived.length < manifest.totalChunks) {
+      this.sigWeak = new Array(manifest.totalChunks).fill(0);
+      this.sigStrong = new Uint8Array(manifest.totalChunks * 32);
+      this.sigReceived = 0;
+      this.callbacks.onStatus('preparing', 'Requesting fingerprints to reuse your previous version');
+      this.sendControl({ type: 'signature-request' });
+      return;
+    }
+
+    this.sendControl({
+      type: 'resume-bitmap',
+      receivedIndices: alreadyReceived,
+    });
+  }
+
   private async handleControlPayload(msg: Record<string, unknown>): Promise<void> {
     try {
       if (msg.type === 'manifest' && msg.manifest) {
-        const manifest = msg.manifest as FileManifest;
-        this.manifest = manifest;
-        if (manifest.encrypted && manifest.ivBase) {
-          this.ivPrefix = base64UrlToUint8Array(manifest.ivBase);
-          if (!this.decryptionKey) {
-            this.callbacks.onError('Missing decryption key in transfer link (#fragment).');
-            return;
-          }
-        }
-        await saveManifest(manifest);
-        this.callbacks.onManifest?.(manifest);
-
-        const alreadyReceived = this.saveWritable
-          ? []
-          : await getReceivedChunkIndices(manifest.sessionId);
-        if (!this.saveWritable) {
-          try {
-            await ensureCapacity(Math.max(0, manifest.fileSize - alreadyReceived.length * manifest.chunkSize));
-          } catch (err) {
-            this.callbacks.onError(err instanceof Error ? err.message : 'Not enough storage.');
-            return;
-          }
-        }
-        this.verifiedSet = new Set(alreadyReceived);
-        this.bytesReceived = Math.min(manifest.fileSize, alreadyReceived.length * manifest.chunkSize);
-        this.startTime = performance.now();
-
-        const statusDetail =
-          this.transport === 'webrtc'
-            ? `Receiving direct over ${manifest.parallelLanes} parallel WebRTC lanes`
-            : this.transport === 'ws-relay'
-              ? 'Receiving over encrypted WebSocket relay tunnel'
-              : 'Receiving in background worker over encrypted HTTPS relay';
-        this.callbacks.onStatus('transferring', statusDetail);
-        void acquireWakeLock().then((wl) => {
-          this.wakeLock = wl;
-        });
-
-        this.baseRef = await this.resolveBase(manifest);
-        if (this.baseRef && manifest.totalChunks > 0 && alreadyReceived.length < manifest.totalChunks) {
-          this.sigWeak = new Array(manifest.totalChunks).fill(0);
-          this.sigStrong = new Uint8Array(manifest.totalChunks * 32);
-          this.sigReceived = 0;
-          this.callbacks.onStatus('preparing', 'Requesting fingerprints to reuse your previous version');
-          this.sendControl({ type: 'signature-request' });
-          return;
-        }
-
-        this.sendControl({
-          type: 'resume-bitmap',
-          receivedIndices: alreadyReceived,
-        });
+        await this.continueWithManifest(msg.manifest as FileManifest);
       } else if (msg.type === 'signature' && this.manifest && this.sigStrong) {
         const from = Number(msg.from);
         const weak = Array.isArray(msg.weak) ? (msg.weak as number[]) : [];

@@ -32,8 +32,33 @@ export async function generateEncryptionKey(): Promise<{ key: CryptoKey; exporte
   };
 }
 
+export function normalizeKeyString(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let cleaned = raw.trim();
+  if (cleaned.includes('#')) {
+    const hashPart = cleaned.split('#').pop() || '';
+    const params = new URLSearchParams(hashPart);
+    const k = params.get('key');
+    if (k) cleaned = k;
+  }
+  cleaned = cleaned.replace(/^#?key=/i, '').trim();
+  if (cleaned.includes('%')) {
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch {
+      // keep original if not valid percent encoding
+    }
+  }
+  cleaned = cleaned.replace(/\s+/g, '');
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export async function importEncryptionKey(exported: string): Promise<CryptoKey> {
-  const raw = base64UrlToUint8Array(exported);
+  const normalized = normalizeKeyString(exported);
+  if (!normalized) {
+    throw new Error('Decryption key is empty.');
+  }
+  const raw = base64UrlToUint8Array(normalized);
   const rawCopy = new Uint8Array(raw.byteLength);
   rawCopy.set(raw);
   return crypto.subtle.importKey(

@@ -29,6 +29,7 @@ import {
   arrayBufferToBase64Url,
   computeFileFingerprint,
   generateEncryptionKey,
+  normalizeKeyString,
 } from '../utils/crypto';
 import { formatBytes, formatCountdown, formatDuration } from '../utils/format';
 import { clearSessionStorage, forgetLibraryEntry, listLibrary, type LibraryEntry } from '../utils/idb';
@@ -81,6 +82,35 @@ function generateSessionId(): string {
   return `aeth-${hex}`;
 }
 
+const LOCAL_KEYS_STORAGE = 'aetheris-local-session-keys';
+
+function saveLocalSessionKey(sessionId: string, key: string | null | undefined): void {
+  const cleaned = normalizeKeyString(key);
+  if (!sessionId || !cleaned || typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(LOCAL_KEYS_STORAGE);
+    const map: Record<string, string> = raw ? JSON.parse(raw) : {};
+    map[sessionId] = cleaned;
+    const entries = Object.entries(map);
+    const trimmed = entries.length > 30 ? Object.fromEntries(entries.slice(-30)) : map;
+    localStorage.setItem(LOCAL_KEYS_STORAGE, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function getLocalSessionKey(sessionId: string): string | null {
+  if (!sessionId || typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(LOCAL_KEYS_STORAGE);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, string>;
+    return normalizeKeyString(map[sessionId]);
+  } catch {
+    return null;
+  }
+}
+
 function parseReceiveInput(raw: string): { sessionId: string; key: string | null } {
   const trimmed = raw.trim();
   if (!trimmed) return { sessionId: '', key: null };
@@ -90,7 +120,7 @@ function parseReceiveInput(raw: string): { sessionId: string; key: string | null
       const sessionId = url.searchParams.get('receive') || '';
       const hash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
       const hashParams = new URLSearchParams(hash);
-      return { sessionId, key: hashParams.get('key') };
+      return { sessionId, key: normalizeKeyString(hashParams.get('key')) };
     }
   } catch {
     // Fallback to raw ID parsing
@@ -100,7 +130,7 @@ function parseReceiveInput(raw: string): { sessionId: string; key: string | null
   let key: string | null = null;
   if (hashPart) {
     const hp = new URLSearchParams(hashPart);
-    key = hp.get('key');
+    key = normalizeKeyString(hp.get('key') ?? hashPart);
   }
   return { sessionId: cleanId, key };
 }
@@ -133,8 +163,10 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [sendError, setSendError] = useState<string | null>(null);
   const [sendManifest, setSendManifest] = useState<FileManifest | null>(null);
   const [shareUrl, setShareUrl] = useState<string>('');
+  const [shareKey, setShareKey] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(false);
   const [sendTransport, setSendTransport] = useState<ActiveTransport>('webrtc');
   const [sendSignaling, setSendSignaling] = useState<'websocket' | 'https-sse' | null>(null);
 
@@ -169,6 +201,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     refreshSavedCopies();
   };
   const [receiveKey, setReceiveKey] = useState<string | null>(null);
+  const [needsKeyUnlock, setNeedsKeyUnlock] = useState<boolean>(false);
   const [receiveMode, setReceiveMode] = useState<TransferMode>('p2p');
   const [receiveStatus, setReceiveStatus] = useState<TransferStatus>('idle');
   const [receiveDetail, setReceiveDetail] = useState<string>('');
@@ -220,8 +253,12 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     if (rxId) {
       const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
       const hashParams = new URLSearchParams(hash);
-      const key = hashParams.get('key');
-      setReceiveInput(rxId);
+      const fragmentKey = normalizeKeyString(hashParams.get('key'));
+      const key = fragmentKey || getLocalSessionKey(rxId);
+      if (fragmentKey) {
+        saveLocalSessionKey(rxId, fragmentKey);
+      }
+      setReceiveInput(key ? `${rxId}#key=${key}` : rxId);
       setReceiveKey(key);
       setActiveTab('receive');
 
@@ -322,6 +359,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     setSendError(null);
     setSendManifest(null);
     setShareUrl('');
+    setShareKey(null);
     setQrDataUrl('');
     setSendProgress({
       completedChunks: 0,
@@ -389,6 +427,10 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
       };
 
       setSendManifest(manifest);
+      setShareKey(exportedKey);
+      if (exportedKey) {
+        saveLocalSessionKey(sessionId, exportedKey);
+      }
       const link = `${window.location.origin}/?receive=${sessionId}${exportedKey ? `#key=${exportedKey}` : ''}`;
       setShareUrl(link);
 
@@ -495,6 +537,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     setReceiveStatus('idle');
     setReceiveDetail('');
     setReceiveError(null);
+    setNeedsKeyUnlock(false);
     setReceiveManifest(null);
     setReceiveProgress({
       completedChunks: 0,
@@ -521,11 +564,18 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   ) => {
     const parsed = parseReceiveInput(overrideSid ?? receiveInput);
     const sid = parsed.sessionId;
-    const key = overrideKey !== undefined ? overrideKey : parsed.key || receiveKey;
+    const key =
+      overrideKey !== undefined
+        ? normalizeKeyString(overrideKey)
+        : parsed.key || normalizeKeyString(receiveKey) || getLocalSessionKey(sid);
 
     if (!sid || !/^[a-zA-Z0-9_-]{6,48}$/.test(sid)) {
       setReceiveError('Enter a valid Aetheris transfer ID or share link.');
       return;
+    }
+
+    if (key) {
+      saveLocalSessionKey(sid, key);
     }
 
     let pickedHandle: SaveFileHandleLike | null = null;
@@ -567,6 +617,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           onTransportChange: (t) => setReceiveTransport(t),
           onSignalingChange: (ch) => setReceiveSignaling(ch),
           onManifest: (manifest) => setReceiveManifest(manifest),
+          onMissingKey: () => setNeedsKeyUnlock(true),
           onProgress: (info) => setReceiveProgress(info),
           onComplete: ({ blob, savedToDisk: wroteDirect }) => {
             setTimeout(refreshSavedCopies, 500);
@@ -585,6 +636,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             }
           },
           onError: (msg) => {
+            if (/decryption key|fragment/i.test(msg)) {
+              setNeedsKeyUnlock(true);
+            }
             setReceiveError(msg);
             setReceiveStatus('error');
           },
@@ -648,10 +702,41 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
-        setReceiveError(err instanceof Error ? err.message : 'Vault download failed.');
+        const msg = err instanceof Error ? err.message : 'Vault download failed.';
+        if (/decryption key|fragment/i.test(msg)) {
+          setNeedsKeyUnlock(true);
+        }
+        setReceiveError(msg);
         setReceiveStatus('error');
       }
     }
+  };
+
+  const handleUnlockWithKey = async () => {
+    const cleanKey = normalizeKeyString(receiveKey);
+    if (!cleanKey) {
+      setReceiveError('Paste the decryption key from the sending device first.');
+      return;
+    }
+    const parsed = parseReceiveInput(receiveInput);
+    if (parsed.sessionId) {
+      saveLocalSessionKey(parsed.sessionId, cleanKey);
+    }
+    setReceiveError(null);
+    setNeedsKeyUnlock(false);
+
+    if (receiveMode === 'p2p' && receiverEngineRef.current) {
+      try {
+        await receiverEngineRef.current.supplyDecryptionKey(cleanKey);
+        return;
+      } catch (err) {
+        setReceiveError(err instanceof Error ? err.message : 'Invalid decryption key.');
+        setNeedsKeyUnlock(true);
+        return;
+      }
+    }
+
+    await startReceiving(receiveMode, undefined, cleanKey, streamDirectToDisk);
   };
 
   const handleLoadProgressivePreview = async () => {
@@ -669,6 +754,13 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     await navigator.clipboard.writeText(shareUrl);
     setCopiedLink(true);
     setTimeout(() => setCopiedLink(false), 1800);
+  };
+
+  const copyShareKey = async () => {
+    if (!shareKey) return;
+    await navigator.clipboard.writeText(shareKey);
+    setCopiedKey(true);
+    setTimeout(() => setCopiedKey(false), 1800);
   };
 
   const deleteVaultSession = async (id: string) => {
@@ -1105,6 +1197,16 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                           {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                           <span>{copiedLink ? 'Copied' : 'Copy Link'}</span>
                         </button>
+                        {shareKey && (
+                          <button
+                            type="button"
+                            onClick={() => void copyShareKey()}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {copiedKey ? <Check className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                            <span>{copiedKey ? 'Key Copied' : 'Copy Key'}</span>
+                          </button>
+                        )}
                         <a
                           href={shareUrl}
                           target="_blank"
@@ -1115,6 +1217,11 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                           <span>Open Receiver Tab</span>
                         </a>
                       </div>
+                      {shareKey && (
+                        <p className="text-[11px] leading-relaxed text-slate-500">
+                          Key stays strictly in <span className="font-mono">#key=</span>. If a messaging preview or browser redirect strips the fragment, paste the copied key on the receiver.
+                        </p>
+                      )}
                       {typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-') && (
                         <p className="text-[11px] leading-relaxed text-amber-700">
                           You are on the private developer preview host; for separate phones or external devices, open the Shared App URL on both devices.
@@ -1227,10 +1334,56 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   id="rx-session"
                   type="text"
                   value={receiveInput}
-                  onChange={(e) => setReceiveInput(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setReceiveInput(val);
+                    const p = parseReceiveInput(val);
+                    if (p.key) {
+                      setReceiveKey(p.key);
+                      if (p.sessionId) saveLocalSessionKey(p.sessionId, p.key);
+                    } else if (p.sessionId) {
+                      setReceiveKey(getLocalSessionKey(p.sessionId));
+                    } else {
+                      setReceiveKey(null);
+                    }
+                  }}
                   placeholder="https://…/?receive=aeth-4a91c2#key=… or aeth-4a91c2"
                   className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
                 />
+              </div>
+
+              <div>
+                <label htmlFor="rx-key" className="block text-xs font-medium text-slate-700">
+                  Decryption key (auto-filled from #key= fragment, or paste if stripped)
+                </label>
+                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                  <input
+                    id="rx-key"
+                    type="text"
+                    value={receiveKey ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const normalized = normalizeKeyString(val);
+                      setReceiveKey(val.trim() ? normalized ?? val : null);
+                    }}
+                    placeholder="Paste decryption key from sender if missing from URL"
+                    className={`min-w-0 flex-1 rounded-lg border bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none ${
+                      needsKeyUnlock
+                        ? 'border-amber-500 ring-1 ring-amber-500/30'
+                        : 'border-slate-200 focus:border-blue-600'
+                    }`}
+                  />
+                  {needsKeyUnlock && (
+                    <button
+                      type="button"
+                      onClick={() => void handleUnlockWithKey()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>Unlock &amp; Continue</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div>
@@ -1582,7 +1735,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                           <button
                             type="button"
                             onClick={() => {
-                              setReceiveInput(s.id);
+                              const cachedKey = getLocalSessionKey(s.id);
+                              setReceiveInput(cachedKey ? `${s.id}#key=${cachedKey}` : s.id);
+                              setReceiveKey(cachedKey);
                               setReceiveMode('vault');
                               switchTab('receive');
                             }}
