@@ -1,4 +1,5 @@
 import type { LaneMetrics, VaultSessionSummary } from '../types/transfer';
+import { getDriveStreamSource } from './googleDriveAuth';
 
 export interface VaultUploadOptions {
   sessionId: string;
@@ -65,10 +66,13 @@ export async function uploadFileToVault(opts: VaultUploadOptions): Promise<Vault
       reject(new Error(err.message || 'Background worker error during upload.'));
     };
 
+    const driveSource = getDriveStreamSource(opts.file);
+
     worker.postMessage({
       type: 'vault-upload',
       sessionId: opts.sessionId,
-      file: opts.file,
+      file: driveSource ? undefined : opts.file,
+      driveSource: driveSource ?? undefined,
       chunkSize: opts.chunkSize,
       parallelLanes: opts.parallelLanes,
       fileHash: opts.fileHash,

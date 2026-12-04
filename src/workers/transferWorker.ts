@@ -12,6 +12,7 @@ import {
   getReceivedChunkIndices,
   saveChunk,
 } from '../utils/idb';
+import { fetchDriveByteRange, type DriveStreamSource } from '../utils/driveRange';
 import { OpfsChunkWriter, opfsWriterSupported } from '../utils/opfsWriter';
 
 // Disk-backed storage for vault downloads (large video/audio never sits in RAM).
@@ -169,6 +170,7 @@ self.onmessage = async (event: MessageEvent) => {
       const {
         sessionId,
         file,
+        driveSource,
         chunkSize,
         parallelLanes,
         fileHash,
@@ -179,7 +181,8 @@ self.onmessage = async (event: MessageEvent) => {
         burnAfterDownload,
       } = msg as {
         sessionId: string;
-        file: File;
+        file?: File;
+        driveSource?: DriveStreamSource;
         chunkSize: number;
         parallelLanes: number;
         fileHash: string;
@@ -190,7 +193,15 @@ self.onmessage = async (event: MessageEvent) => {
         burnAfterDownload: boolean;
       };
 
-      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+      if (!file && !driveSource) {
+        throw new Error('Missing source file for vault upload.');
+      }
+
+      const fileName = driveSource ? driveSource.fileName : file!.name;
+      const fileSize = driveSource ? driveSource.fileSize : file!.size;
+      const mimeType = (driveSource ? driveSource.mimeType : file!.type) || 'application/octet-stream';
+
+      const totalChunks = Math.max(1, Math.ceil(fileSize / chunkSize));
       const encKey = encrypted && exportedKey ? await importEncryptionKey(exportedKey) : null;
       const ivPrefix = encrypted && ivBase ? base64UrlToUint8Array(ivBase) : null;
 
@@ -200,9 +211,9 @@ self.onmessage = async (event: MessageEvent) => {
         signal: controller.signal,
         body: JSON.stringify({
           id: sessionId,
-          fileName: file.name,
-          fileSize: file.size,
-          mimeType: file.type || 'application/octet-stream',
+          fileName,
+          fileSize,
+          mimeType,
           chunkSize,
           totalChunks,
           fileHash,
@@ -229,7 +240,7 @@ self.onmessage = async (event: MessageEvent) => {
 
       const laneCount = Math.max(1, Math.min(8, parallelLanes));
       let completedChunks = presentSet.size;
-      let bytesTransferred = Math.min(file.size, completedChunks * chunkSize);
+      let bytesTransferred = Math.min(fileSize, completedChunks * chunkSize);
       const startTime = performance.now();
       const laneMetrics: LaneMetrics[] = Array.from({ length: laneCount }, (_, i) => ({
         laneId: i,
@@ -246,14 +257,14 @@ self.onmessage = async (event: MessageEvent) => {
         const elapsed = Math.max(0.05, (now - startTime) / 1000);
         const throughputMbps = (bytesTransferred * 8) / (elapsed * 1_000_000);
         const bps = bytesTransferred / elapsed;
-        const remaining = Math.max(0, file.size - bytesTransferred);
+        const remaining = Math.max(0, fileSize - bytesTransferred);
         self.postMessage({
           type: 'progress',
           payload: {
             completedChunks,
             totalChunks,
-            bytesTransferred: Math.min(file.size, bytesTransferred),
-            totalBytes: file.size,
+            bytesTransferred: Math.min(fileSize, bytesTransferred),
+            totalBytes: fileSize,
             throughputMbps,
             etaSeconds: bps > 0 ? remaining / bps : 0,
             lanes: laneMetrics.map((m) => ({ ...m })),
@@ -263,8 +274,10 @@ self.onmessage = async (event: MessageEvent) => {
 
       const prepareChunk = async (chunkIndex: number) => {
         const start = chunkIndex * chunkSize;
-        const end = Math.min(file.size, start + chunkSize);
-        const plainBuf = await file.slice(start, end).arrayBuffer();
+        const end = Math.min(fileSize, start + chunkSize);
+        const plainBuf = driveSource
+          ? await fetchDriveByteRange(driveSource, start, end, controller.signal)
+          : await file!.slice(start, end).arrayBuffer();
         let bodyBuf = plainBuf;
         if (encrypted && encKey && ivPrefix) {
           bodyBuf = await encryptChunk(encKey, ivPrefix, chunkIndex, plainBuf);
@@ -483,6 +496,7 @@ self.onmessage = async (event: MessageEvent) => {
       const {
         sessionId,
         file,
+        driveSource,
         chunkSize,
         pendingChunks,
         parallelLanes,
@@ -492,7 +506,8 @@ self.onmessage = async (event: MessageEvent) => {
         targetClientId,
       } = msg as {
         sessionId: string;
-        file: File;
+        file?: File;
+        driveSource?: DriveStreamSource;
         chunkSize: number;
         pendingChunks: number[];
         parallelLanes: number;
@@ -502,6 +517,11 @@ self.onmessage = async (event: MessageEvent) => {
         targetClientId: string | null;
       };
 
+      if (!file && !driveSource) {
+        throw new Error('Missing source file for HTTP relay send.');
+      }
+
+      const fileSize = driveSource ? driveSource.fileSize : file!.size;
       const encKey = encrypted && exportedKey ? await importEncryptionKey(exportedKey) : null;
       const ivPrefix = encrypted && ivBase ? base64UrlToUint8Array(ivBase) : null;
       const queue = [...pendingChunks];
@@ -514,8 +534,10 @@ self.onmessage = async (event: MessageEvent) => {
           if (chunkIndex === undefined) break;
 
           const start = chunkIndex * chunkSize;
-          const end = Math.min(file.size, start + chunkSize);
-          const plainBuf = await file.slice(start, end).arrayBuffer();
+          const end = Math.min(fileSize, start + chunkSize);
+          const plainBuf = driveSource
+            ? await fetchDriveByteRange(driveSource, start, end, controller.signal)
+            : await file!.slice(start, end).arrayBuffer();
           const plainHash = new Uint8Array(await crypto.subtle.digest('SHA-256', plainBuf));
 
           let wirePayload = plainBuf;

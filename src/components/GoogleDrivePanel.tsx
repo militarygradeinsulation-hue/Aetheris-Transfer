@@ -16,12 +16,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatBytes } from '../utils/format';
 import {
   deleteDriveFile,
-  downloadDriveFileAsFile,
   getDriveAccessToken,
   initDriveAuth,
   isGoogleWorkspaceDoc,
   isSafeExternalUrl,
   listDriveFiles,
+  prepareDriveFileForTransfer,
   renameDriveFile,
   signInWithGoogleDrive,
   signOutGoogleDrive,
@@ -152,30 +152,35 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
     const controller = new AbortController();
     transferAbortRef.current = controller;
 
+    const isExport = isGoogleWorkspaceDoc(item.mimeType) || !Number(item.size || 0);
     setDriveError(null);
     setDriveSuccess(null);
-    setActiveTransferLabel(`Fetching "${item.name}" from Google Drive…`);
-    setTransferProgress({ loaded: 0, total: Number(item.size || 0) });
+    if (isExport) {
+      setActiveTransferLabel(`Exporting "${item.name}" from Google Drive…`);
+      setTransferProgress({ loaded: 0, total: Number(item.size || 0) });
+    }
 
     try {
-      const downloadedFile = await downloadDriveFileAsFile(
+      const transferFile = await prepareDriveFileForTransfer(
         token,
         item,
         (loaded, total) => {
-          setTransferProgress({ loaded, total });
+          if (isExport) {
+            setTransferProgress({ loaded, total });
+          }
         },
         controller.signal
       );
       transferAbortRef.current = null;
       setActiveTransferLabel(null);
       setTransferProgress(null);
-      onSendFileFromDrive(downloadedFile);
+      onSendFileFromDrive(transferFile);
     } catch (err) {
       transferAbortRef.current = null;
       setActiveTransferLabel(null);
       setTransferProgress(null);
       if ((err as Error).name === 'AbortError') return;
-      setDriveError(err instanceof Error ? err.message : 'Failed to fetch file from Google Drive.');
+      setDriveError(err instanceof Error ? err.message : 'Failed to prepare file from Google Drive.');
       if (!getDriveAccessToken()) setNeedsAuth(true);
     }
   };
@@ -267,7 +272,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
         <div>
           <h3 className="text-lg font-semibold text-slate-900 dark:text-white">Google Drive Workspace Bridge</h3>
           <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-400">
-            Pull files directly from Google Drive to beam over P2P or upload local files to your Drive.
+            Stream binary Drive files up to 50 GB directly over P2P with zero browser storage, or upload local files to your Drive.
           </p>
         </div>
 

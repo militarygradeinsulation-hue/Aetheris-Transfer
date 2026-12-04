@@ -9,7 +9,10 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { clearSession, ensureCapacity, getCompletedFile, saveChunk, storageKind } from './chunkStore';
+import { fetchDriveByteRange, type DriveStreamSource } from './driveRange';
 import { getOpfsDir } from './idb';
+
+export { fetchDriveByteRange, type DriveStreamSource };
 
 export const DRIVE_SCOPES = [
   'https://www.googleapis.com/auth/drive',
@@ -204,6 +207,128 @@ async function cleanupStaleDriveTempFiles(): Promise<void> {
   } catch {
     // ignore cleanup failures
   }
+}
+
+const driveSourceRegistry = new WeakMap<object, DriveStreamSource>();
+
+export function getDriveStreamSource(file: unknown): DriveStreamSource | null {
+  if (!file || typeof file !== 'object') return null;
+  return driveSourceRegistry.get(file) ?? null;
+}
+
+async function fetchDriveRangeChecked(
+  source: DriveStreamSource,
+  start: number,
+  end: number,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  try {
+    return await fetchDriveByteRange(source, start, end, signal);
+  } catch (err) {
+    if (err instanceof Error && err.name === 'DriveAuthExpiredError') {
+      cachedAccessToken = null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Creates a lightweight, Blob/File-compatible handle backed by Google Drive HTTP Range requests.
+ * Binary files up to 50 GB stream chunk-by-chunk directly into P2P/Relay/Vault lanes with 0 bytes
+ * buffered in browser RAM or OPFS storage.
+ */
+export function createDriveStreamFile(accessToken: string, item: DriveFileItem): File {
+  const fileSize = Number(item.size || 0);
+  if (!Number.isFinite(fileSize) || fileSize <= 0) {
+    throw new Error(`"${item.name}" has an unknown or empty byte size and cannot be range-streamed.`);
+  }
+
+  const mimeType = item.mimeType || 'application/octet-stream';
+  const parsedTime = item.modifiedTime ? Date.parse(item.modifiedTime) : NaN;
+  const lastModified = Number.isFinite(parsedTime) ? parsedTime : Date.now();
+
+  const source: DriveStreamSource = {
+    fileId: item.id,
+    accessToken,
+    fileName: item.name,
+    fileSize,
+    mimeType,
+    lastModified,
+  };
+
+  const makeRangeBlob = (baseStart: number, baseEnd: number, type: string): Blob => {
+    const length = Math.max(0, baseEnd - baseStart);
+    const blobLike: Blob = {
+      size: length,
+      type,
+      slice(start = 0, end = length, contentType = ''): Blob {
+        const s = Number.isFinite(start) ? start : 0;
+        const e = Number.isFinite(end) ? end : length;
+        const normStart = s < 0 ? Math.max(0, length + s) : Math.min(length, s);
+        const normEnd = e < 0 ? Math.max(0, length + e) : Math.min(length, e);
+        const clampedEnd = Math.max(normStart, normEnd);
+        return makeRangeBlob(baseStart + normStart, baseStart + clampedEnd, contentType || '');
+      },
+      async arrayBuffer(): Promise<ArrayBuffer> {
+        return fetchDriveRangeChecked(source, baseStart, baseEnd);
+      },
+      async bytes(): Promise<Uint8Array<ArrayBuffer>> {
+        const buf = await fetchDriveRangeChecked(source, baseStart, baseEnd);
+        return new Uint8Array(buf);
+      },
+      async text(): Promise<string> {
+        const buf = await fetchDriveRangeChecked(source, baseStart, baseEnd);
+        return new TextDecoder().decode(buf);
+      },
+      stream(): ReadableStream<Uint8Array<ArrayBuffer>> {
+        let cursor = baseStart;
+        const STREAM_SLICE_BYTES = 4 * 1024 * 1024;
+        const abortController = new AbortController();
+        return new ReadableStream<Uint8Array<ArrayBuffer>>({
+          async pull(controller) {
+            if (cursor >= baseEnd) {
+              controller.close();
+              return;
+            }
+            const nextEnd = Math.min(baseEnd, cursor + STREAM_SLICE_BYTES);
+            const buf = await fetchDriveRangeChecked(source, cursor, nextEnd, abortController.signal);
+            cursor = nextEnd;
+            controller.enqueue(new Uint8Array(buf));
+            if (cursor >= baseEnd) {
+              controller.close();
+            }
+          },
+          cancel() {
+            abortController.abort();
+          },
+        });
+      },
+    };
+    return blobLike;
+  };
+
+  const rootBlob = makeRangeBlob(0, fileSize, mimeType);
+  const fileLike = Object.assign(rootBlob, {
+    name: item.name,
+    lastModified,
+    webkitRelativePath: '',
+  }) as unknown as File;
+
+  driveSourceRegistry.set(fileLike, source);
+  return fileLike;
+}
+
+export async function prepareDriveFileForTransfer(
+  accessToken: string,
+  item: DriveFileItem,
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal
+): Promise<File> {
+  const sizeBytes = Number(item.size || 0);
+  if (sizeBytes > 0 && !isGoogleWorkspaceDoc(item.mimeType)) {
+    return createDriveStreamFile(accessToken, item);
+  }
+  return downloadDriveFileAsFile(accessToken, item, onProgress, signal);
 }
 
 export async function downloadDriveFileAsFile(

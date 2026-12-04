@@ -30,6 +30,7 @@ import {
   type DeltaWorkerMessage,
 } from './delta';
 import { formatBytes } from './format';
+import { getDriveStreamSource } from './googleDriveAuth';
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -1035,10 +1036,12 @@ export class P2PSenderEngine {
         reject(new Error(err.message || 'HTTP relay worker crashed.'));
       };
 
+      const driveSource = getDriveStreamSource(this.file);
       worker.postMessage({
         type: 'http-relay-send',
         sessionId: this.manifest.sessionId,
-        file: this.file,
+        file: driveSource ? undefined : this.file,
+        driveSource: driveSource ?? undefined,
         chunkSize: this.manifest.chunkSize,
         pendingChunks: pendingSnapshot,
         parallelLanes: this.manifest.parallelLanes,
