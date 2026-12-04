@@ -856,17 +856,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   );
 
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white shadow-xs">
+    <div className="rounded-2xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
       {/* Workspace Segmented Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-6 py-4">
-        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
           <button
             type="button"
             onClick={() => switchTab('send')}
             className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'send'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-950 dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
             }`}
           >
             Send Files
@@ -876,8 +876,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             onClick={() => switchTab('receive')}
             className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'receive'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-950 dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
             }`}
           >
             Receive File
@@ -887,8 +887,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             onClick={() => switchTab('vault')}
             className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'vault'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-950 dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
             }`}
           >
             Active Vault
@@ -898,15 +898,15 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             onClick={() => switchTab('drive')}
             className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'drive'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-950 dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
             }`}
           >
             Google Drive
           </button>
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-slate-500">
+        <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
           <span>Max 50 GB per file</span>
           <span aria-hidden="true">·</span>
           <span>Lossless SHA-256 chunks</span>
@@ -917,7 +917,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
       {/* TAB 1: SEND FILES */}
       {activeTab === 'send' && (
-        <div className="grid grid-cols-1 divide-y divide-slate-200 lg:grid-cols-12 lg:divide-x lg:divide-y-0">
+        <div className="grid grid-cols-1 divide-y divide-slate-200 lg:grid-cols-12 lg:divide-x lg:divide-y-0 dark:divide-slate-800">
           {/* Left Column: File Drop & Transfer Options */}
           <div className="p-6 sm:p-8 lg:col-span-7">
             {/* Dropzone */}
@@ -941,8 +941,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               }}
               className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-6 py-10 text-center transition-colors ${
                 dragActive
-                  ? 'border-blue-600 bg-blue-50/50'
-                  : 'border-slate-300 bg-[#F8FAFC] hover:border-slate-400'
+                  ? 'border-blue-600 bg-blue-50/50 dark:border-blue-500 dark:bg-blue-950/30'
+                  : 'border-slate-300 bg-[#F8FAFC] hover:border-slate-400 dark:border-slate-700 dark:bg-slate-950/60 dark:hover:border-slate-600'
               }`}
             >
               <input
@@ -953,41 +953,41 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               />
               {selectedFile ? (
                 <div className="flex flex-col items-center">
-                  <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-slate-900 text-white">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-950">
                     <FileIcon className="h-5 w-5" />
                   </div>
-                  <p className="mt-3 max-w-md truncate text-sm font-semibold text-slate-900">
+                  <p className="mt-3 max-w-md truncate text-sm font-semibold text-slate-900 dark:text-white">
                     {selectedFile.name}
                   </p>
-                  <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums">
+                  <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
                     {formatBytes(selectedFile.size)} · {selectedFile.type || 'application/octet-stream'}
                   </p>
-                  <span className="mt-3 text-xs font-medium text-blue-700 hover:underline">
+                  <span className="mt-3 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400">
                     Choose a different file
                   </span>
                 </div>
               ) : (
                 <div className="flex flex-col items-center">
-                  <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
                     <FolderUp className="h-5 w-5" />
                   </div>
-                  <p className="mt-3 text-sm font-semibold text-slate-900">
+                  <p className="mt-3 text-sm font-semibold text-slate-900 dark:text-white">
                     Drop any video, audio master, ZIP archive, or document here
                   </p>
-                  <p className="mt-1 text-xs text-slate-500">
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                     Streams directly from disk in slices up to 50 GB without loading into memory
                   </p>
                 </div>
               )}
             </div>
 
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
               <span>Need a file stored in Google Drive?</span>
               <button
                 type="button"
                 disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
                 onClick={() => switchTab('drive')}
-                className="inline-flex items-center gap-1.5 font-medium text-blue-700 hover:text-blue-800 hover:underline disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 font-medium text-blue-700 hover:text-blue-800 hover:underline disabled:opacity-50 cursor-pointer dark:text-blue-400 dark:hover:text-blue-300"
               >
                 <HardDrive className="h-3.5 w-3.5" />
                 <span>Import a file from Google Drive</span>
@@ -999,12 +999,12 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               {/* Transport Strategy */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <p className="text-sm font-medium text-slate-900">Delivery route</p>
-                  <p className="text-xs text-slate-500">
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">Delivery route</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
                     Direct device-to-device first, or temporary storage when recipient is offline
                   </p>
                 </div>
-                <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
                   <button
                     type="button"
                     disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
@@ -1013,7 +1013,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       if (parallelLanes === 6) setParallelLanes(4);
                     }}
                     className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                      mode === 'p2p' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                      mode === 'p2p'
+                        ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-950 dark:text-white'
+                        : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     Direct P2P (WebRTC)
@@ -1026,7 +1028,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       if (parallelLanes === 4) setParallelLanes(6);
                     }}
                     className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                      mode === 'vault' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                      mode === 'vault'
+                        ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-950 dark:text-white'
+                        : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     Temporary Vault
@@ -1035,9 +1039,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               </div>
 
               {/* Parallelism & Chunk Size */}
-              <div className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-5 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-5 sm:grid-cols-2 dark:border-slate-800">
                 <div>
-                  <label htmlFor="send-lanes" className="block text-xs font-medium text-slate-700">
+                  <label htmlFor="send-lanes" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                     Parallel transfer lanes
                   </label>
                   <select
@@ -1045,7 +1049,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     value={parallelLanes}
                     disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
                     onChange={(e) => setParallelLanes(Number(e.target.value))}
-                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-blue-500"
                   >
                     <option value={1}>1 lane (Sequential)</option>
                     <option value={2}>2 parallel lanes</option>
@@ -1056,7 +1060,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 </div>
 
                 <div>
-                  <label htmlFor="send-chunk" className="block text-xs font-medium text-slate-700">
+                  <label htmlFor="send-chunk" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                     Segment size
                   </label>
                   <select
@@ -1066,7 +1070,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     onChange={(e) =>
                       setChunkSetting(e.target.value === 'auto' ? 'auto' : Number(e.target.value))
                     }
-                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-blue-500"
                   >
                     <option value="auto">
                       Auto ({formatBytes(activeChunkSize)} for this route)
@@ -1081,23 +1085,23 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               </div>
 
               {/* Security & Retention */}
-              <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-5">
-                <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700">
+              <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-5 dark:border-slate-800">
+                <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300">
                   <input
                     type="checkbox"
                     checked={e2eeEnabled}
                     disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
                     onChange={(e) => setE2eeEnabled(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 accent-blue-700"
+                    className="h-4 w-4 rounded border-slate-300 accent-blue-700 dark:border-slate-600 dark:accent-blue-500"
                   />
                   <span>End-to-end encrypt chunks (AES-GCM-256, key stays in URL fragment)</span>
                 </label>
               </div>
 
               {mode === 'vault' && (
-                <div className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-5 sm:grid-cols-2 dark:border-slate-800">
                   <div>
-                    <label htmlFor="vault-ttl" className="block text-xs font-medium text-slate-700">
+                    <label htmlFor="vault-ttl" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                       Automatic deletion window
                     </label>
                     <select
@@ -1105,7 +1109,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       value={ttlSeconds}
                       disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
                       onChange={(e) => setTtlSeconds(Number(e.target.value))}
-                      className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                      className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-blue-500"
                     >
                       <option value={900}>Delete after 15 minutes</option>
                       <option value={3600}>Delete after 1 hour</option>
@@ -1114,13 +1118,13 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     </select>
                   </div>
                   <div className="flex items-end pb-2">
-                    <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700">
+                    <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300">
                       <input
                         type="checkbox"
                         checked={burnAfterDownload}
                         disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
                         onChange={(e) => setBurnAfterDownload(e.target.checked)}
-                        className="h-4 w-4 rounded border-slate-300 accent-blue-700"
+                        className="h-4 w-4 rounded border-slate-300 accent-blue-700 dark:border-slate-600 dark:accent-blue-500"
                       />
                       <span>Purge immediately after 1st download</span>
                     </label>
@@ -1129,9 +1133,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               )}
 
               {vaultExceedsCapacity && vaultCapacity && selectedFile && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
                   <div className="flex items-start gap-2.5">
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
                     <span>
                       {formatBytes(selectedFile.size)} exceeds this server&apos;s temporary vault free disk ({formatBytes(vaultCapacity.usableBytes)} available). Use Direct P2P (WebRTC) to stream up to 50 GB directly with zero server storage.
                     </span>
@@ -1142,7 +1146,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       setMode('p2p');
                       setParallelLanes(4);
                     }}
-                    className="rounded-md bg-amber-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-950 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="rounded-md bg-amber-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-950 whitespace-nowrap shrink-0 cursor-pointer dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
                   >
                     Switch to Direct P2P
                   </button>
@@ -1150,7 +1154,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               )}
 
               {sendError && (
-                <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+                <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/70 dark:bg-red-950/50 dark:text-red-200">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>{sendError}</span>
                 </div>
@@ -1163,7 +1167,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     type="button"
                     disabled={!selectedFile || vaultExceedsCapacity}
                     onClick={() => void startSending()}
-                    className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500 whitespace-nowrap shrink-0 cursor-pointer dark:bg-blue-600 dark:hover:bg-blue-500 dark:disabled:bg-slate-800 dark:disabled:text-slate-500"
                   >
                     <Upload className="h-4 w-4" />
                     <span>
@@ -1176,7 +1180,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   <button
                     type="button"
                     onClick={() => senderEngineRef.current?.pause()}
-                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                   >
                     <Pause className="h-4 w-4" />
                     <span>Pause Transfer</span>
@@ -1187,7 +1191,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   <button
                     type="button"
                     onClick={() => senderEngineRef.current?.resume()}
-                    className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer dark:bg-blue-600 dark:hover:bg-blue-500"
                   >
                     <Play className="h-4 w-4" />
                     <span>Resume Transfer</span>
@@ -1198,7 +1202,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   <button
                     type="button"
                     onClick={() => senderEngineRef.current?.forceRelayFallback()}
-                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                   >
                     <ShieldCheck className="h-4 w-4" />
                     <span>Use Encrypted Relay Now</span>
@@ -1209,7 +1213,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   <button
                     type="button"
                     onClick={resetSender}
-                    className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                   >
                     <RefreshCw className="h-4 w-4" />
                     <span>Reset Session</span>
@@ -1220,11 +1224,11 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           </div>
 
           {/* Right Column: Live Link, QR Code & Parallel Lane Telemetry */}
-          <div className="bg-[#F8FAFC] p-6 sm:p-8 lg:col-span-5">
+          <div className="bg-[#F8FAFC] p-6 sm:p-8 lg:col-span-5 dark:bg-slate-950/60">
             {sendManifest ? (
               <div className="space-y-6">
                 <div>
-                  <div className="flex items-center justify-between text-xs text-slate-500">
+                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                     <span className="font-mono">
                       {sendManifest.sessionId} ·{' '}
                       {mode === 'vault'
@@ -1236,21 +1240,21 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                             : 'Encrypted HTTPS Relay'}
                       {sendSignaling ? ` · ${sendSignaling === 'websocket' ? 'WS' : 'SSE'}` : ''}
                     </span>
-                    <span className="inline-flex items-center gap-1 font-medium text-slate-800">
-                      {sendManifest.encrypted && <Lock className="h-3.5 w-3.5 text-blue-700" />}
+                    <span className="inline-flex items-center gap-1 font-medium text-slate-800 dark:text-slate-200">
+                      {sendManifest.encrypted && <Lock className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" />}
                       {sendStatus === 'completed' ? 'Verified' : sendStatus.replace('-', ' ')}
                     </span>
                   </div>
-                  <p className="mt-1.5 text-sm font-medium text-slate-900">
+                  <p className="mt-1.5 text-sm font-medium text-slate-900 dark:text-white">
                     {sendDetail || 'Session active'}
                   </p>
                 </div>
 
                 {/* QR + Link */}
                 {shareUrl && (
-                  <div className="flex flex-col items-center gap-4 border-t border-slate-200 pt-5 sm:flex-row sm:items-start">
+                  <div className="flex flex-col items-center gap-4 border-t border-slate-200 pt-5 sm:flex-row sm:items-start dark:border-slate-800">
                     {qrDataUrl && (
-                      <div className="shrink-0 rounded-lg border border-slate-200 bg-white p-2">
+                      <div className="shrink-0 rounded-lg border border-slate-200 bg-white p-2 dark:border-slate-700">
                         <img
                           src={qrDataUrl}
                           alt={`QR code for transfer ${sendManifest.sessionId}`}
@@ -1260,17 +1264,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       </div>
                     )}
                     <div className="min-w-0 flex-1 space-y-2.5">
-                      <p className="text-xs font-medium text-slate-700">
+                      <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
                         Scan QR or open link on receiving device
                       </p>
-                      <div className="truncate rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-700">
+                      <div className="truncate rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
                         {shareUrl}
                       </div>
                       <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
                           onClick={() => void copyShareUrl()}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
                         >
                           {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                           <span>{copiedLink ? 'Copied' : 'Copy Link'}</span>
@@ -1279,7 +1283,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                           <button
                             type="button"
                             onClick={() => void copyShareKey()}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                           >
                             {copiedKey ? <Check className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
                             <span>{copiedKey ? 'Key Copied' : 'Copy Key'}</span>
@@ -1289,19 +1293,19 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                           href={shareUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
                           <span>Open Receiver Tab</span>
                         </a>
                       </div>
                       {shareKey && (
-                        <p className="text-[11px] leading-relaxed text-slate-500">
+                        <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                           Key stays strictly in <span className="font-mono">#key=</span>. If a messaging preview or browser redirect strips the fragment, paste the copied key on the receiver.
                         </p>
                       )}
                       {typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-') && (
-                        <p className="text-[11px] leading-relaxed text-amber-700">
+                        <p className="text-[11px] leading-relaxed text-amber-700 dark:text-amber-400">
                           You are on the private developer preview host; for separate phones or external devices, open the Shared App URL on both devices.
                         </p>
                       )}
@@ -1310,37 +1314,37 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 )}
 
                 {/* Progress Bar & Metrics */}
-                <div className="space-y-3 border-t border-slate-200 pt-5">
+                <div className="space-y-3 border-t border-slate-200 pt-5 dark:border-slate-800">
                   <div className="flex items-baseline justify-between">
-                    <span className="font-mono text-2xl font-semibold text-slate-900 tabular-nums">
+                    <span className="font-mono text-2xl font-semibold text-slate-900 tabular-nums dark:text-white">
                       {sendPct}%
                     </span>
-                    <span className="font-mono text-xs text-slate-600 tabular-nums">
+                    <span className="font-mono text-xs text-slate-600 tabular-nums dark:text-slate-400">
                       {formatBytes(sendProgress.bytesTransferred)} / {formatBytes(sendManifest.fileSize)}
                     </span>
                   </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                     <div
-                      className="h-full bg-blue-700 transition-all duration-150"
+                      className="h-full bg-blue-700 transition-all duration-150 dark:bg-blue-500"
                       style={{ width: `${sendPct}%` }}
                     />
                   </div>
                   <div className="grid grid-cols-3 gap-2 pt-1 font-mono text-xs tabular-nums">
                     <div>
-                      <span className="block text-slate-500">Speed</span>
-                      <span className="font-medium text-slate-900">
+                      <span className="block text-slate-500 dark:text-slate-400">Speed</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">
                         {sendProgress.throughputMbps.toFixed(1)} Mbps
                       </span>
                     </div>
                     <div>
-                      <span className="block text-slate-500">Segments</span>
-                      <span className="font-medium text-slate-900">
+                      <span className="block text-slate-500 dark:text-slate-400">Segments</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">
                         {sendProgress.completedChunks} / {sendProgress.totalChunks}
                       </span>
                     </div>
                     <div>
-                      <span className="block text-slate-500">Remaining</span>
-                      <span className="font-medium text-slate-900">
+                      <span className="block text-slate-500 dark:text-slate-400">Remaining</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">
                         {sendStatus === 'completed' ? '0 sec' : formatDuration(sendProgress.etaSeconds)}
                       </span>
                     </div>
@@ -1349,15 +1353,15 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
                 {/* Parallel Lanes Breakdown */}
                 {sendProgress.lanes.length > 0 && (
-                  <div className="space-y-2 border-t border-slate-200 pt-5">
-                    <p className="text-xs font-medium text-slate-700">
+                  <div className="space-y-2 border-t border-slate-200 pt-5 dark:border-slate-800">
+                    <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
                       Parallel lane throughput
                     </p>
                     <div className="space-y-1.5">
                       {sendProgress.lanes.map((lane) => (
                         <div key={lane.laneId} className="flex items-center justify-between font-mono text-xs tabular-nums">
-                          <span className="text-slate-500">Lane {lane.laneId + 1}</span>
-                          <span className="text-slate-700">
+                          <span className="text-slate-500 dark:text-slate-400">Lane {lane.laneId + 1}</span>
+                          <span className="text-slate-700 dark:text-slate-300">
                             {formatBytes(lane.bytesTransferred)} · {lane.throughputMbps.toFixed(1)} Mbps
                           </span>
                         </div>
@@ -1366,22 +1370,22 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   </div>
                 )}
 
-                <div className="border-t border-slate-200 pt-4 font-mono text-[11px] text-slate-500">
+                <div className="border-t border-slate-200 pt-4 font-mono text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
                   Fingerprint: {sendManifest.fileHash.slice(0, 24)}…
                 </div>
               </div>
             ) : (
               <div className="flex h-full flex-col justify-center py-8 text-left">
-                <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700">
+                <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
                   <QrCode className="h-5 w-5" />
                 </div>
-                <h3 className="mt-4 text-base font-semibold text-slate-900">
+                <h3 className="mt-4 text-base font-semibold text-slate-900 dark:text-white">
                   Instant link &amp; QR pairing
                 </h3>
-                <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                   Select a file to generate a peer-to-peer WebRTC tunnel or an auto-expiring vault drop. Share the link or scan the QR code from Windows, Mac, iOS, or Android.
                 </p>
-                <ul className="mt-5 space-y-2 border-t border-slate-200 pt-4 text-xs text-slate-600">
+                <ul className="mt-5 space-y-2 border-t border-slate-200 pt-4 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-400">
                   <li>Direct WebRTC routes bytes directly between browsers over STUN</li>
                   <li>AES-GCM-256 keys stay exclusively in the URL hash fragment</li>
                   <li>IndexedDB tracks verified chunks so dropped links resume mid-file</li>
@@ -1394,18 +1398,18 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
       {/* TAB 2: RECEIVE FILE */}
       {activeTab === 'receive' && (
-        <div className="grid grid-cols-1 divide-y divide-slate-200 lg:grid-cols-12 lg:divide-x lg:divide-y-0">
+        <div className="grid grid-cols-1 divide-y divide-slate-200 lg:grid-cols-12 lg:divide-x lg:divide-y-0 dark:divide-slate-800">
           <div className="p-6 sm:p-8 lg:col-span-7">
-            <h3 className="text-lg font-semibold text-slate-900">
+            <h3 className="text-lg font-semibold text-slate-900 dark:text-white">
               Connect to incoming transfer
             </h3>
-            <p className="mt-1 text-sm text-slate-600">
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
               Paste a transfer link or session identifier from the sending device.
             </p>
 
             <div className="mt-5 space-y-4">
               <div>
-                <label htmlFor="rx-session" className="block text-xs font-medium text-slate-700">
+                <label htmlFor="rx-session" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   Transfer link or session ID
                 </label>
                 <input
@@ -1426,12 +1430,12 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     }
                   }}
                   placeholder="https://…/?receive=aeth-4a91c2#key=… or aeth-4a91c2"
-                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-500"
                 />
               </div>
 
               <div>
-                <label htmlFor="rx-key" className="block text-xs font-medium text-slate-700">
+                <label htmlFor="rx-key" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   Decryption key (auto-filled from #key= fragment, or paste if stripped)
                 </label>
                 <div className="mt-1.5 flex flex-wrap items-center gap-2">
@@ -1445,17 +1449,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       setReceiveKey(val.trim() ? normalized ?? val : null);
                     }}
                     placeholder="Paste decryption key from sender if missing from URL"
-                    className={`min-w-0 flex-1 rounded-lg border bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none ${
+                    className={`min-w-0 flex-1 rounded-lg border bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 ${
                       needsKeyUnlock
                         ? 'border-amber-500 ring-1 ring-amber-500/30'
-                        : 'border-slate-200 focus:border-blue-600'
+                        : 'border-slate-200 focus:border-blue-600 dark:border-slate-700 dark:focus:border-blue-500'
                     }`}
                   />
                   {needsKeyUnlock && (
                     <button
                       type="button"
                       onClick={() => void handleUnlockWithKey()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
                     >
                       <Lock className="h-3.5 w-3.5" />
                       <span>Unlock &amp; Continue</span>
@@ -1465,10 +1469,10 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               </div>
 
               <div>
-                <label htmlFor="rx-base" className="text-xs font-medium text-slate-700">
+                <label htmlFor="rx-base" className="text-xs font-medium text-slate-700 dark:text-slate-300">
                   Previous version (optional): download only what changed
                 </label>
-                <p className="mt-0.5 text-xs text-slate-500">
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   Files you received before in this browser are reused automatically. Pick a file only if
                   your previous version came from somewhere else.
                 </p>
@@ -1478,16 +1482,16 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     type="file"
                     disabled={receiveStatus !== 'idle' && receiveStatus !== 'error'}
                     onChange={(e) => setBaseVersionFile(e.target.files?.[0] ?? null)}
-                    className="block text-sm text-slate-700 file:mr-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-3 file:py-2 file:text-sm file:font-medium file:text-slate-800 hover:file:bg-slate-50"
+                    className="block text-sm text-slate-700 file:mr-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-3 file:py-2 file:text-sm file:font-medium file:text-slate-800 hover:file:bg-slate-50 dark:text-slate-300 dark:file:border-slate-700 dark:file:bg-slate-800 dark:file:text-slate-200 dark:hover:file:bg-slate-700"
                   />
                   {baseVersionFile && (
-                    <span className="text-xs text-slate-500">
+                    <span className="text-xs text-slate-500 dark:text-slate-400">
                       Reusing matching data from {baseVersionFile.name}
                     </span>
                   )}
                 </div>
                 {savedCopies.length > 0 && (
-                  <details className="mt-2 text-xs text-slate-600">
+                  <details className="mt-2 text-xs text-slate-600 dark:text-slate-400">
                     <summary className="cursor-pointer select-none">
                       Saved copies in this browser ({savedCopies.length},{' '}
                       {formatBytes(savedCopies.reduce((n, c) => n + c.fileSize, 0))})
@@ -1501,7 +1505,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                           <button
                             type="button"
                             onClick={() => void forgetSavedCopy(c.fileName)}
-                            className="shrink-0 rounded border border-slate-200 px-2 py-0.5 hover:bg-slate-50 cursor-pointer"
+                            className="shrink-0 rounded border border-slate-200 px-2 py-0.5 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:hover:bg-slate-800"
                           >
                             Forget
                           </button>
@@ -1512,12 +1516,12 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 )}
               </div>
               {supportsFileSystemAccess && (
-                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
                   <input
                     type="checkbox"
                     checked={streamDirectToDisk}
                     onChange={(e) => setStreamDirectToDisk(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 accent-blue-700"
+                    className="h-4 w-4 rounded border-slate-300 accent-blue-700 dark:border-slate-600 dark:accent-blue-500"
                   />
                   <span>
                     Stream verified segments directly to disk file (recommended for files &gt;2 GB)
@@ -1529,7 +1533,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 <button
                   type="button"
                   onClick={() => void startReceiving('p2p', undefined, undefined, streamDirectToDisk)}
-                  className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer dark:bg-blue-600 dark:hover:bg-blue-500"
                 >
                   <Download className="h-4 w-4" />
                   <span>Connect Direct WebRTC</span>
@@ -1537,7 +1541,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 <button
                   type="button"
                   onClick={() => void startReceiving('vault', undefined, undefined, streamDirectToDisk)}
-                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                 >
                   <ShieldCheck className="h-4 w-4" />
                   <span>Fetch from Temporary Vault</span>
@@ -1546,7 +1550,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   <button
                     type="button"
                     onClick={resetReceiver}
-                    className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
                   >
                     <span>Clear</span>
                   </button>
@@ -1554,7 +1558,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               </div>
 
               {receiveError && (
-                <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+                <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/70 dark:bg-red-950/50 dark:text-red-200">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>{receiveError}</span>
                 </div>
@@ -1562,11 +1566,11 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
               {/* Progressive Playback / Preview */}
               {isPreviewableMedia && (receiveProgress.completedChunks > 0 || previewMediaUrl) && (
-                <div className="space-y-3 border-t border-slate-200 pt-5">
+                <div className="space-y-3 border-t border-slate-200 pt-5 dark:border-slate-800">
                   <div className="flex items-center justify-between">
                     <div>
-                      <p className="text-sm font-medium text-slate-900">Progressive media preview</p>
-                      <p className="text-xs text-slate-500">
+                      <p className="text-sm font-medium text-slate-900 dark:text-white">Progressive media preview</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
                         Inspect received contiguous segments before or upon completion
                       </p>
                     </div>
@@ -1574,7 +1578,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       <button
                         type="button"
                         onClick={() => void handleLoadProgressivePreview()}
-                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                       >
                         Refresh Buffer ({receiveProgress.completedChunks} chunks)
                       </button>
@@ -1585,7 +1589,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     <video
                       src={previewMediaUrl}
                       controls
-                      className="max-h-72 w-full rounded-lg border border-slate-200 bg-black"
+                      className="max-h-72 w-full rounded-lg border border-slate-200 bg-black dark:border-slate-800"
                     />
                   )}
                   {previewMediaUrl && receiveManifest?.mimeType.startsWith('audio/') && (
@@ -1595,12 +1599,12 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     <img
                       src={previewMediaUrl}
                       alt={receiveManifest.fileName}
-                      className="max-h-72 rounded-lg border border-slate-200 object-contain"
+                      className="max-h-72 rounded-lg border border-slate-200 object-contain dark:border-slate-800"
                       referrerPolicy="no-referrer"
                     />
                   )}
                   {previewChunkCount > 0 && (
-                    <p className="font-mono text-xs text-slate-500 tabular-nums">
+                    <p className="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
                       Buffered {previewChunkCount} contiguous leading chunks
                     </p>
                   )}
@@ -1609,11 +1613,11 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             </div>
           </div>
 
-          <div className="bg-[#F8FAFC] p-6 sm:p-8 lg:col-span-5">
+          <div className="bg-[#F8FAFC] p-6 sm:p-8 lg:col-span-5 dark:bg-slate-950/60">
             {receiveManifest ? (
               <div className="space-y-6">
                 <div>
-                  <div className="flex items-center justify-between text-xs text-slate-500">
+                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                     <span className="font-mono">
                       {receiveManifest.sessionId} ·{' '}
                       {receiveMode === 'vault'
@@ -1625,48 +1629,48 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                             : 'Encrypted HTTPS Relay'}
                       {receiveSignaling ? ` · ${receiveSignaling === 'websocket' ? 'WS' : 'SSE'}` : ''}
                     </span>
-                    <span className="font-medium text-slate-800">{receiveStatus}</span>
+                    <span className="font-medium text-slate-800 dark:text-slate-200">{receiveStatus}</span>
                   </div>
-                  <p className="mt-1.5 truncate text-base font-semibold text-slate-900">
+                  <p className="mt-1.5 truncate text-base font-semibold text-slate-900 dark:text-white">
                     {receiveManifest.fileName}
                   </p>
-                  <p className="mt-0.5 font-mono text-xs text-slate-500 tabular-nums">
+                  <p className="mt-0.5 font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
                     {formatBytes(receiveManifest.fileSize)} · {receiveManifest.mimeType}
                   </p>
-                  <p className="mt-2 text-xs text-slate-600">{receiveDetail}</p>
+                  <p className="mt-2 text-xs text-slate-600 dark:text-slate-400">{receiveDetail}</p>
                 </div>
 
-                <div className="space-y-3 border-t border-slate-200 pt-5">
+                <div className="space-y-3 border-t border-slate-200 pt-5 dark:border-slate-800">
                   <div className="flex items-baseline justify-between">
-                    <span className="font-mono text-2xl font-semibold text-slate-900 tabular-nums">
+                    <span className="font-mono text-2xl font-semibold text-slate-900 tabular-nums dark:text-white">
                       {receivePct}%
                     </span>
-                    <span className="font-mono text-xs text-slate-600 tabular-nums">
+                    <span className="font-mono text-xs text-slate-600 tabular-nums dark:text-slate-400">
                       {formatBytes(receiveProgress.bytesTransferred)} / {formatBytes(receiveManifest.fileSize)}
                     </span>
                   </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                     <div
-                      className="h-full bg-blue-700 transition-all duration-150"
+                      className="h-full bg-blue-700 transition-all duration-150 dark:bg-blue-500"
                       style={{ width: `${receivePct}%` }}
                     />
                   </div>
                   <div className="grid grid-cols-3 gap-2 pt-1 font-mono text-xs tabular-nums">
                     <div>
-                      <span className="block text-slate-500">Rate</span>
-                      <span className="font-medium text-slate-900">
+                      <span className="block text-slate-500 dark:text-slate-400">Rate</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">
                         {receiveProgress.throughputMbps.toFixed(1)} Mbps
                       </span>
                     </div>
                     <div>
-                      <span className="block text-slate-500">Verified</span>
-                      <span className="font-medium text-slate-900">
+                      <span className="block text-slate-500 dark:text-slate-400">Verified</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">
                         {receiveProgress.verifiedChunks} / {receiveManifest.totalChunks}
                       </span>
                     </div>
                     <div>
-                      <span className="block text-slate-500">Retried</span>
-                      <span className="font-medium text-slate-900">
+                      <span className="block text-slate-500 dark:text-slate-400">Retried</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">
                         {receiveProgress.retriedChunks}
                       </span>
                     </div>
@@ -1674,8 +1678,8 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 </div>
 
                 {(receivedBlobUrl || savedToDisk) && (
-                  <div className="border-t border-slate-200 pt-5">
-                    <div className="mb-3 flex items-center gap-2 text-xs font-medium text-emerald-700">
+                  <div className="border-t border-slate-200 pt-5 dark:border-slate-800">
+                    <div className="mb-3 flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-400">
                       <CheckCircle2 className="h-4 w-4" />
                       <span>
                         {savedToDisk
@@ -1688,7 +1692,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                         <a
                           href={receivedBlobUrl}
                           download={receiveManifest.fileName}
-                          className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+                          className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
                         >
                           <Download className="h-4 w-4" />
                           <span>Save Verified File ({formatBytes(receiveManifest.fileSize)})</span>
@@ -1700,21 +1704,21 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                               setDriveSaveError(null);
                               setConfirmSaveToDrive(true);
                             }}
-                            className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                            className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                           >
-                            <HardDrive className="h-4 w-4 text-blue-700" />
+                            <HardDrive className="h-4 w-4 text-blue-700 dark:text-blue-400" />
                             <span>Save to Google Drive</span>
                           </button>
                         )}
                         {driveSavedItem && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800">
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200">
                             <span className="font-medium">Saved &ldquo;{driveSavedItem.name}&rdquo; to Google Drive</span>
                             {isSafeExternalUrl(driveSavedItem.webViewLink) && (
                               <a
                                 href={driveSavedItem.webViewLink}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 font-medium text-emerald-900 underline"
+                                className="inline-flex items-center gap-1 font-medium text-emerald-900 underline dark:text-emerald-300"
                               >
                                 <span>Open in Drive</span>
                                 <ExternalLink className="h-3 w-3" />
@@ -1729,7 +1733,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               </div>
             ) : receiveStatus !== 'idle' ? (
               <div className="flex h-full flex-col justify-center py-8">
-                <div className="text-xs font-medium text-blue-700">
+                <div className="text-xs font-medium text-blue-700 dark:text-blue-400">
                   {receiveMode === 'vault'
                     ? 'Temporary Vault'
                     : receiveTransport === 'webrtc'
@@ -1739,19 +1743,19 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                         : 'Encrypted HTTPS Relay'}
                   {receiveSignaling ? ` · ${receiveSignaling === 'websocket' ? 'WS' : 'SSE'}` : ''}
                 </div>
-                <h4 className="mt-1.5 text-base font-semibold text-slate-900">
+                <h4 className="mt-1.5 text-base font-semibold text-slate-900 dark:text-white">
                   {receiveStatus === 'error' ? 'Connection issue' : 'Establishing transfer session'}
                 </h4>
-                <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                   {receiveDetail || 'Connecting to signaling server and awaiting sender manifest…'}
                 </p>
               </div>
             ) : (
               <div className="flex h-full flex-col justify-center py-8">
-                <h4 className="text-base font-semibold text-slate-900">
+                <h4 className="text-base font-semibold text-slate-900 dark:text-white">
                   Automatic resume &amp; integrity check
                 </h4>
-                <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                   Every incoming chunk is decrypted locally in browser memory, hashed with SHA-256, and persisted to IndexedDB. If your connection drops, reconnecting resumes strictly from missing segments.
                 </p>
               </div>
@@ -1765,17 +1769,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         <div className="p-6 sm:p-8">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h3 className="text-lg font-semibold text-slate-900">
+              <h3 className="text-lg font-semibold text-slate-900 dark:text-white">
                 Ephemeral Vault Storage
               </h3>
-              <p className="mt-0.5 text-sm text-slate-600">
+              <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-400">
                 Temporary private drops awaiting offline recipients. Expired drops are automatically purged from disk.
               </p>
             </div>
             <button
               type="button"
               onClick={() => void fetchVaultSessions()}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               <span>Refresh</span>
@@ -1784,13 +1788,13 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
           {vaultLoading && vaultSessions.length === 0 ? (
             <div className="mt-6 space-y-3">
-              <div className="h-11 rounded-lg bg-slate-100" />
-              <div className="h-11 rounded-lg bg-slate-100" />
+              <div className="h-11 rounded-lg bg-slate-100 dark:bg-slate-800" />
+              <div className="h-11 rounded-lg bg-slate-100 dark:bg-slate-800" />
             </div>
           ) : vaultSessions.length === 0 ? (
-            <div className="mt-6 rounded-xl border border-slate-200 bg-[#F8FAFC] px-6 py-10 text-center">
-              <p className="text-sm font-medium text-slate-900">No temporary vault drops active</p>
-              <p className="mt-1 text-xs text-slate-500">
+            <div className="mt-6 rounded-xl border border-slate-200 bg-[#F8FAFC] px-6 py-10 text-center dark:border-slate-800 dark:bg-slate-950/60">
+              <p className="text-sm font-medium text-slate-900 dark:text-white">No temporary vault drops active</p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 Switch to Send Files and choose Temporary Vault when a recipient is offline.
               </p>
               <button
@@ -1799,16 +1803,16 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   setMode('vault');
                   switchTab('send');
                 }}
-                className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
               >
                 Create Temporary Drop
               </button>
             </div>
           ) : (
-            <div className="mt-6 overflow-x-auto border-t border-slate-200">
+            <div className="mt-6 overflow-x-auto border-t border-slate-200 dark:border-slate-800">
               <table className="w-full text-left text-sm">
                 <thead>
-                  <tr className="border-b border-slate-200 text-xs font-medium text-slate-500">
+                  <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     <th className="py-3 pr-4">File</th>
                     <th className="px-4 py-3 text-right">Size</th>
                     <th className="px-4 py-3 text-right">Chunks</th>
@@ -1817,26 +1821,26 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                     <th className="py-3 pl-4 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200">
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                   {vaultSessions.map((s) => (
-                    <tr key={s.id} className="hover:bg-slate-50/70">
+                    <tr key={s.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                       <td className="py-3.5 pr-4">
-                        <div className="font-medium text-slate-900">{s.fileName}</div>
-                        <div className="font-mono text-xs text-slate-500">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">{s.fileName}</div>
+                        <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
                           {s.id} · {s.encrypted ? 'E2EE' : 'Plaintext'}
                           {s.burnAfterDownload ? ' · Burn on 1st download' : ''}
                         </div>
                       </td>
-                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums dark:text-slate-300">
                         {formatBytes(s.fileSize)}
                       </td>
-                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums dark:text-slate-300">
                         {s.uploadedChunks} / {s.totalChunks}
                       </td>
-                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums dark:text-slate-300">
                         {formatCountdown(s.expiresAt, nowTick)}
                       </td>
-                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 tabular-nums dark:text-slate-300">
                         {s.downloadCount}
                       </td>
                       <td className="py-3.5 pl-4 text-right">
@@ -1850,7 +1854,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                               setReceiveMode('vault');
                               switchTab('receive');
                             }}
-                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                           >
                             Receive
                           </button>
@@ -1858,7 +1862,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                             type="button"
                             onClick={() => void deleteVaultSession(s.id)}
                             aria-label={`Delete ${s.fileName}`}
-                            className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-200 hover:text-red-700 cursor-pointer"
+                            className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-200 hover:text-red-700 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:border-red-800 dark:hover:text-red-400"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -1889,20 +1893,20 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 px-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 px-4 dark:bg-slate-950/75"
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg">
-            <h4 className="text-base font-semibold text-slate-900">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg dark:border-slate-800 dark:bg-slate-900">
+            <h4 className="text-base font-semibold text-slate-900 dark:text-white">
               Save received file to Google Drive?
             </h4>
-            <p className="mt-2 text-sm leading-relaxed text-slate-600">
-              Confirm uploading <span className="font-medium text-slate-900">{receiveManifest.fileName}</span> (
+            <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+              Confirm uploading <span className="font-medium text-slate-900 dark:text-white">{receiveManifest.fileName}</span> (
               {formatBytes(receivedBlob.size)}) to your connected Google Drive account.
             </p>
 
             {driveSaving && driveSaveProgress && (
-              <div className="mt-4 rounded-lg border border-blue-200 bg-blue-50/60 p-3">
-                <div className="flex items-center justify-between text-xs font-medium text-slate-800">
+              <div className="mt-4 rounded-lg border border-blue-200 bg-blue-50/60 p-3 dark:border-blue-900/70 dark:bg-blue-950/40">
+                <div className="flex items-center justify-between text-xs font-medium text-slate-800 dark:text-slate-200">
                   <span>Uploading to Google Drive…</span>
                   <span className="font-mono tabular-nums">
                     {driveSaveProgress.total > 0
@@ -1910,9 +1914,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       : formatBytes(driveSaveProgress.uploaded)}
                   </span>
                 </div>
-                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-blue-100">
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-blue-100 dark:bg-slate-800">
                   <div
-                    className="h-full bg-blue-700 transition-all duration-150"
+                    className="h-full bg-blue-700 transition-all duration-150 dark:bg-blue-500"
                     style={{
                       width: `${
                         driveSaveProgress.total > 0
@@ -1926,7 +1930,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             )}
 
             {driveSaveError && (
-              <div className="mt-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+              <div className="mt-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/70 dark:bg-red-950/50 dark:text-red-200">
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span>{driveSaveError}</span>
               </div>
@@ -1937,7 +1941,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 type="button"
                 disabled={driveSaving}
                 onClick={() => setConfirmSaveToDrive(false)}
-                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Cancel
               </button>
@@ -1945,7 +1949,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 type="button"
                 disabled={driveSaving}
                 onClick={() => void handleConfirmedSaveToDrive()}
-                className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap cursor-pointer dark:bg-blue-600 dark:hover:bg-blue-500"
               >
                 {driveSaving ? 'Uploading…' : 'Confirm Upload to Drive'}
               </button>

@@ -106,23 +106,23 @@ const { sessionId, signalingPath, receivePath } = await res.json();`;
   };
 
   return (
-    <section id="ecosystem" className="border-t border-slate-200 bg-white py-20">
+    <section id="ecosystem" className="border-t border-slate-200 bg-white py-20 dark:border-slate-800 dark:bg-[#0B1120]">
       <div className="mx-auto max-w-6xl px-6">
         <div className="max-w-2xl">
-          <p className="text-xs font-medium tracking-wide text-blue-700">
+          <p className="text-xs font-medium tracking-wide text-blue-700 dark:text-blue-400">
             Unified Transfer API
           </p>
-          <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-900 text-balance">
+          <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-900 text-balance dark:text-white">
             Shared transport infrastructure across every Aetheris system.
           </h2>
-          <p className="mt-3 text-base leading-relaxed text-slate-600">
+          <p className="mt-3 text-base leading-relaxed text-slate-600 dark:text-slate-400">
             Instead of maintaining separate upload pipelines for each studio or product, every application connects through one WebRTC signaling and ephemeral vault API.
           </p>
         </div>
 
         <div className="mt-10 grid grid-cols-1 gap-8 lg:grid-cols-12">
           {/* Left: Studio Selector List */}
-          <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-[#F8FAFC] lg:col-span-5">
+          <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-[#F8FAFC] lg:col-span-5 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
             {ECOSYSTEM_APPS.map((app) => {
               const active = app.id === selectedId;
               return (
@@ -135,18 +135,20 @@ const { sessionId, signalingPath, receivePath } = await res.json();`;
                     setHandshakeError(null);
                   }}
                   className={`flex w-full flex-col px-5 py-4 text-left transition-colors cursor-pointer ${
-                    active ? 'bg-white' : 'hover:bg-white/60'
+                    active
+                      ? 'bg-white dark:bg-slate-800/80'
+                      : 'hover:bg-white/60 dark:hover:bg-slate-800/40'
                   }`}
                 >
                   <div className="flex w-full items-center justify-between gap-2">
-                    <span className={`text-sm font-semibold ${active ? 'text-blue-700' : 'text-slate-900'}`}>
+                    <span className={`text-sm font-semibold ${active ? 'text-blue-700 dark:text-blue-400' : 'text-slate-900 dark:text-slate-100'}`}>
                       {app.name}
                     </span>
-                    <span className="font-mono text-xs text-slate-500 tabular-nums">
+                    <span className="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
                       {app.typicalFileRange}
                     </span>
                   </div>
-                  <span className="mt-1 text-xs text-slate-600">
+                  <span className="mt-1 text-xs text-slate-600 dark:text-slate-400">
                     {app.domain} · {app.preferredTransport}
                   </span>
                 </button>
@@ -155,7 +157,7 @@ const { sessionId, signalingPath, receivePath } = await res.json();`;
           </div>
 
           {/* Right: Live API Handshake & SDK Snippet */}
-          <div className="rounded-xl border border-slate-200 bg-[#0F172A] p-6 text-slate-100 lg:col-span-7">
+          <div className="rounded-xl border border-slate-200 bg-[#0F172A] p-6 text-slate-100 lg:col-span-7 dark:border-slate-800 dark:bg-slate-950">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
               <div>
                 <p className="text-sm font-semibold text-white">{selected.name}</p>

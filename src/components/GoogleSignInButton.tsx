@@ -14,7 +14,7 @@ export function GoogleSignInButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="inline-flex h-10 items-center gap-3 rounded-md border border-[#747775] bg-white px-3.5 text-sm font-medium text-[#1F1F1F] transition-colors hover:bg-[#F8F9FA] active:bg-[#E8EAED] disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+      className="inline-flex h-10 items-center gap-3 rounded-md border border-[#747775] bg-white px-3.5 text-sm font-medium text-[#1F1F1F] transition-colors hover:bg-[#F8F9FA] active:bg-[#E8EAED] disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer dark:border-[#8E918F] dark:bg-[#131314] dark:text-[#E3E3E3] dark:hover:bg-[#1F1F21] dark:active:bg-[#2A2A2D]"
     >
       <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center">
         <svg

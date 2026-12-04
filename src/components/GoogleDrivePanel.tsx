@@ -265,21 +265,21 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
     <div className="p-6 sm:p-8">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h3 className="text-lg font-semibold text-slate-900">Google Drive Workspace Bridge</h3>
-          <p className="mt-0.5 text-sm text-slate-600">
+          <h3 className="text-lg font-semibold text-slate-900 dark:text-white">Google Drive Workspace Bridge</h3>
+          <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-400">
             Pull files directly from Google Drive to beam over P2P or upload local files to your Drive.
           </p>
         </div>
 
         {!needsAuth && user && (
           <div className="flex flex-wrap items-center gap-3">
-            <span className="font-mono text-xs text-slate-600">
+            <span className="font-mono text-xs text-slate-600 dark:text-slate-400">
               {user.email || user.displayName || 'Connected account'}
             </span>
             <button
               type="button"
               onClick={() => void handleLogout()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <LogOut className="h-3.5 w-3.5" />
               <span>Sign out</span>
@@ -289,25 +289,25 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
       </div>
 
       {driveError && (
-        <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+        <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/70 dark:bg-red-950/50 dark:text-red-200">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <span>{driveError}</span>
         </div>
       )}
 
       {driveSuccess && (
-        <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+        <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200">
           <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
           <span>{driveSuccess}</span>
         </div>
       )}
 
       {needsAuth ? (
-        <div className="mt-6 rounded-xl border border-slate-200 bg-[#F8FAFC] px-6 py-10 text-center">
-          <p className="text-sm font-semibold text-slate-900">
+        <div className="mt-6 rounded-xl border border-slate-200 bg-[#F8FAFC] px-6 py-10 text-center dark:border-slate-800 dark:bg-slate-950/60">
+          <p className="text-sm font-semibold text-slate-900 dark:text-white">
             Connect your Google account to access Google Drive
           </p>
-          <p className="mx-auto mt-1.5 max-w-lg text-xs leading-relaxed text-slate-600">
+          <p className="mx-auto mt-1.5 max-w-lg text-xs leading-relaxed text-slate-600 dark:text-slate-400">
             Tokens stay strictly in browser memory during this session and authorize direct transfers between your Google Drive and Aetheris peer sessions.
           </p>
           <div className="mt-5 flex justify-center">
@@ -324,19 +324,19 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
           <div className="flex flex-wrap items-center justify-between gap-3">
             <form onSubmit={handleSearchSubmit} className="flex min-w-0 flex-1 items-center gap-2">
               <div className="relative min-w-0 flex-1 max-w-md">
-                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search Google Drive files by name…"
-                  className="w-full rounded-lg border border-slate-200 bg-white py-2 pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                  className="w-full rounded-lg border border-slate-200 bg-white py-2 pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-500"
                 />
               </div>
               <button
                 type="submit"
                 disabled={loadingList}
-                className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Search
               </button>
@@ -345,7 +345,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                 onClick={() => void loadFiles(searchQuery)}
                 disabled={loadingList}
                 aria-label="Refresh Google Drive list"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
@@ -367,7 +367,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                 type="button"
                 disabled={Boolean(activeTransferLabel)}
                 onClick={() => uploadInputRef.current?.click()}
-                className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer dark:bg-blue-600 dark:hover:bg-blue-500"
               >
                 <Upload className="h-3.5 w-3.5" />
                 <span>Upload File to Drive</span>
@@ -377,8 +377,8 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
 
           {/* Active Drive transfer bar */}
           {activeTransferLabel && transferProgress && (
-            <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-900">
+            <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4 dark:border-blue-900/70 dark:bg-blue-950/40">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-900 dark:text-slate-100">
                 <span>{activeTransferLabel}</span>
                 <div className="flex items-center gap-3">
                   <span className="font-mono tabular-nums">
@@ -389,15 +389,15 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                   <button
                     type="button"
                     onClick={() => transferAbortRef.current?.abort()}
-                    className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                   >
                     Cancel
                   </button>
                 </div>
               </div>
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-blue-100">
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-blue-100 dark:bg-slate-800">
                 <div
-                  className="h-full bg-blue-700 transition-all duration-150"
+                  className="h-full bg-blue-700 transition-all duration-150 dark:bg-blue-500"
                   style={{ width: `${transferProgress.total > 0 ? pct : 35}%` }}
                 />
               </div>
@@ -407,44 +407,44 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
           {/* File list */}
           {loadingList && files.length === 0 ? (
             <div className="space-y-2.5">
-              <div className="h-12 rounded-lg bg-slate-100" />
-              <div className="h-12 rounded-lg bg-slate-100" />
-              <div className="h-12 rounded-lg bg-slate-100" />
+              <div className="h-12 rounded-lg bg-slate-100 dark:bg-slate-800" />
+              <div className="h-12 rounded-lg bg-slate-100 dark:bg-slate-800" />
+              <div className="h-12 rounded-lg bg-slate-100 dark:bg-slate-800" />
             </div>
           ) : files.length === 0 ? (
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] px-6 py-10 text-center">
-              <p className="text-sm font-medium text-slate-900">No matching files found in Google Drive</p>
-              <p className="mt-1 text-xs text-slate-500">
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] px-6 py-10 text-center dark:border-slate-800 dark:bg-slate-950/60">
+              <p className="text-sm font-medium text-slate-900 dark:text-white">No matching files found in Google Drive</p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 Upload a file directly to Google Drive or clear your search filter.
               </p>
             </div>
           ) : (
-            <div className="overflow-x-auto border-t border-slate-200">
+            <div className="overflow-x-auto border-t border-slate-200 dark:border-slate-800">
               <table className="w-full text-left text-sm">
                 <thead>
-                  <tr className="border-b border-slate-200 text-xs font-medium text-slate-500">
+                  <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     <th className="py-3 pr-4">File</th>
                     <th className="px-4 py-3 text-right">Size</th>
                     <th className="px-4 py-3 text-right">Modified</th>
                     <th className="py-3 pl-4 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200">
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                   {files.map((item) => {
                     const sizeBytes = Number(item.size || 0);
                     const modifiedLabel = item.modifiedTime
                       ? new Date(item.modifiedTime).toLocaleDateString()
                       : '—';
                     return (
-                      <tr key={item.id} className="hover:bg-slate-50/70">
+                      <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                         <td className="py-3 pr-4">
                           <div className="flex items-center gap-2.5">
-                            <FileIcon className="h-4 w-4 shrink-0 text-slate-400" />
+                            <FileIcon className="h-4 w-4 shrink-0 text-slate-400 dark:text-slate-500" />
                             <div className="min-w-0">
-                              <div className="max-w-xs truncate font-medium text-slate-900 sm:max-w-md">
+                              <div className="max-w-xs truncate font-medium text-slate-900 sm:max-w-md dark:text-slate-100">
                                 {item.name}
                               </div>
-                              <div className="font-mono text-[11px] text-slate-500">
+                              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                                 {isGoogleWorkspaceDoc(item.mimeType)
                                   ? 'Google Workspace (exports on send)'
                                   : item.mimeType}
@@ -452,10 +452,10 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-3 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
+                        <td className="px-4 py-3 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap dark:text-slate-300">
                           {sizeBytes > 0 ? formatBytes(sizeBytes) : 'Doc'}
                         </td>
-                        <td className="px-4 py-3 text-right font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                        <td className="px-4 py-3 text-right font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap dark:text-slate-400">
                           {modifiedLabel}
                         </td>
                         <td className="py-3 pl-4 text-right">
@@ -464,7 +464,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                               type="button"
                               disabled={Boolean(activeTransferLabel)}
                               onClick={() => void handlePullForTransfer(item)}
-                              className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                              className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
                             >
                               <Send className="h-3 w-3" />
                               <span>Send with Aetheris</span>
@@ -475,7 +475,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 aria-label={`Open ${item.name} in Google Drive`}
-                                className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900"
+                                className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-white"
                               >
                                 <ExternalLink className="h-3.5 w-3.5" />
                               </a>
@@ -490,7 +490,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                                 })
                               }
                               aria-label={`Rename ${item.name}`}
-                              className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900 cursor-pointer"
+                              className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-white"
                             >
                               <Pencil className="h-3.5 w-3.5" />
                             </button>
@@ -498,7 +498,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                               type="button"
                               onClick={() => setPendingMutation({ type: 'delete', file: item })}
                               aria-label={`Delete ${item.name}`}
-                              className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-200 hover:text-red-700 cursor-pointer"
+                              className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-200 hover:text-red-700 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400 dark:hover:border-red-800 dark:hover:text-red-400"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -516,7 +516,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                     type="button"
                     disabled={loadingList}
                     onClick={() => void loadFiles(searchQuery, nextPageToken)}
-                    className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                    className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                   >
                     {loadingList ? 'Loading…' : 'Load more files'}
                   </button>
@@ -532,15 +532,15 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 px-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 px-4 dark:bg-slate-950/75"
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg">
-            <h4 className="text-base font-semibold text-slate-900">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg dark:border-slate-800 dark:bg-slate-900">
+            <h4 className="text-base font-semibold text-slate-900 dark:text-white">
               {pendingMutation.type === 'delete'
                 ? 'Delete file from Google Drive?'
                 : 'Rename file in Google Drive?'}
             </h4>
-            <p className="mt-2 text-sm leading-relaxed text-slate-600">
+            <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
               {pendingMutation.type === 'delete'
                 ? `Are you sure you want to delete "${pendingMutation.file.name}" from your Google Drive? This action cannot be undone.`
                 : `Confirm updating the file name of "${pendingMutation.file.name}" in your Google Drive:`}
@@ -553,7 +553,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                 onChange={(e) =>
                   setPendingMutation({ ...pendingMutation, nextName: e.target.value })
                 }
-                className="mt-3 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                className="mt-3 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-blue-500"
               />
             )}
 
@@ -562,7 +562,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                 type="button"
                 disabled={mutating}
                 onClick={() => setPendingMutation(null)}
-                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Cancel
               </button>
@@ -572,8 +572,8 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                 onClick={() => void executeConfirmedMutation()}
                 className={`rounded-lg px-4 py-2 text-xs font-medium text-white whitespace-nowrap cursor-pointer disabled:opacity-60 ${
                   pendingMutation.type === 'delete'
-                    ? 'bg-red-700 hover:bg-red-800'
-                    : 'bg-blue-700 hover:bg-blue-800'
+                    ? 'bg-red-700 hover:bg-red-800 dark:bg-red-600 dark:hover:bg-red-500'
+                    : 'bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500'
                 }`}
               >
                 {mutating
