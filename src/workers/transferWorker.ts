@@ -19,11 +19,13 @@ import { OpfsChunkWriter, opfsWriterSupported } from '../utils/opfsWriter';
 async function openOpfsWriter(): Promise<OpfsChunkWriter | null> {
   if (!opfsWriterSupported()) return null;
   const w = new OpfsChunkWriter();
+  const probeId = `__probe_${Math.random().toString(36).slice(2, 10)}__`;
   try {
-    await w.write('__probe__', 0, 16, new ArrayBuffer(16));
-    await w.remove('__probe__');
+    await w.write(probeId, 0, 16, new ArrayBuffer(16));
+    await w.remove(probeId);
     return w;
   } catch {
+    await w.remove(probeId).catch(() => {});
     return null;
   }
 }
@@ -351,16 +353,25 @@ self.onmessage = async (event: MessageEvent) => {
       };
       self.postMessage({ type: 'vault-session', session });
 
-      if (!streamToDisk && session.sourceType === 'drive-bridge' && !session.encrypted) {
-        self.postMessage({
-          type: 'vault-download-done',
-          blob: null,
-          session,
-          previewBlob: null,
-          savedToDisk: false,
-          directBridge: true,
-        });
-        return;
+      if (!streamToDisk && !session.encrypted) {
+        let shouldDirectStream = session.sourceType === 'drive-bridge' || session.fileSize > 512 * 1024 * 1024;
+        if (!shouldDirectStream && navigator.storage?.estimate) {
+          const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+          if (quota > 0 && quota - usage < session.fileSize) {
+            shouldDirectStream = true;
+          }
+        }
+        if (shouldDirectStream) {
+          self.postMessage({
+            type: 'vault-download-done',
+            blob: null,
+            session,
+            previewBlob: null,
+            savedToDisk: false,
+            directBridge: true,
+          });
+          return;
+        }
       }
 
       const decKey = session.encrypted && keyBase64Url ? await importEncryptionKey(keyBase64Url) : null;
@@ -388,6 +399,7 @@ self.onmessage = async (event: MessageEvent) => {
       const queue: number[] = [];
       const enqueuedOrSaved = new Set<number>(alreadySaved);
       let serverCompleted = Boolean(session.completed || session.sourceType === 'drive-bridge');
+      let fatalWaitError: Error | null = null;
       let waiters: Array<() => void> = [];
 
       const wakeWaiters = () => {
@@ -420,6 +432,11 @@ self.onmessage = async (event: MessageEvent) => {
       const syncFromSessionSnapshot = async () => {
         try {
           const r = await fetch(`/api/vault/sessions/${session.id}`, { signal: controller.signal });
+          if (r.status === 404) {
+            fatalWaitError = new Error('Transfer session expired or was removed before completion.');
+            wakeWaiters();
+            return;
+          }
           if (!r.ok) return;
           const json = (await r.json()) as {
             session: VaultSessionSummary & { presentChunkIndices?: number[] };
@@ -483,15 +500,16 @@ self.onmessage = async (event: MessageEvent) => {
           });
         }
         pollTimer = setInterval(() => {
-          if (!serverCompleted && !controller.signal.aborted) {
+          if (!serverCompleted && !controller.signal.aborted && !fatalWaitError) {
             void syncFromSessionSnapshot();
           }
-        }, 1500);
+        }, 1200);
       }
 
       const nextChunkToDownload = async (): Promise<number | null> => {
         while (true) {
           if (controller.signal.aborted) throw new Error('Download aborted.');
+          if (fatalWaitError) throw fatalWaitError;
           const idx = queue.shift();
           if (idx !== undefined) return idx;
           if (serverCompleted && enqueuedOrSaved.size >= session.totalChunks) {
@@ -520,6 +538,40 @@ self.onmessage = async (event: MessageEvent) => {
       }));
 
       let lastEmit = 0;
+      if (completedChunks > 0) {
+        self.postMessage({
+          type: 'progress',
+          payload: {
+            completedChunks,
+            totalChunks: session.totalChunks,
+            bytesTransferred,
+            totalBytes: session.fileSize,
+            throughputMbps: 0,
+            etaSeconds: 0,
+            lanes: laneMetrics.map((m) => ({ ...m })),
+          },
+        });
+      }
+
+      const fetchChunkWithRetry = async (chunkIndex: number): Promise<ArrayBuffer> => {
+        let lastErr: Error | null = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (controller.signal.aborted) throw new Error('Download aborted.');
+          const chunkRes = await fetch(`/api/vault/sessions/${session.id}/chunks/${chunkIndex}`, {
+            signal: controller.signal,
+          });
+          if (chunkRes.ok) {
+            return chunkRes.arrayBuffer();
+          }
+          lastErr = new Error(`Failed fetching chunk ${chunkIndex} (${chunkRes.status})`);
+          if (chunkRes.status === 404 && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 250));
+          } else if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+          }
+        }
+        throw lastErr ?? new Error(`Failed fetching chunk ${chunkIndex}`);
+      };
 
       const workers = Array.from({ length: laneCount }, async (_, laneId) => {
         while (true) {
@@ -528,11 +580,7 @@ self.onmessage = async (event: MessageEvent) => {
           if (controller.signal.aborted) throw new Error('Download aborted.');
 
           laneMetrics[laneId].activeChunk = chunkIndex;
-          const chunkRes = await fetch(`/api/vault/sessions/${session.id}/chunks/${chunkIndex}`, {
-            signal: controller.signal,
-          });
-          if (!chunkRes.ok) throw new Error(`Failed fetching chunk ${chunkIndex}`);
-          let buf = await chunkRes.arrayBuffer();
+          let buf = await fetchChunkWithRetry(chunkIndex);
 
           if (session.encrypted && decKey && ivPrefix) {
             buf = await decryptChunk(decKey, ivPrefix, chunkIndex, buf);
@@ -604,18 +652,23 @@ self.onmessage = async (event: MessageEvent) => {
           previewBlob: null,
           savedToDisk: true,
         });
-      } else {
-        let blob: Blob;
-        let previewBlob: Blob | null;
-        if (opfs) {
-          const file = await opfs.getFile(session.id, session.fileSize);
-          const type = session.mimeType || 'application/octet-stream';
-          blob = new File([file.slice(0, session.fileSize, type)], session.fileName, { type });
-          previewBlob = blob; // Disk-backed: safe to play and seek at any size.
-        } else {
-          blob = await assembleSessionBlob(session.id, session.totalChunks, session.mimeType);
-          previewBlob = (await buildContiguousPrefixBlob(session.id, session.mimeType))?.blob ?? null;
+      } else if (opfs) {
+        const file = await opfs.getFile(session.id, session.fileSize);
+        if (file.size !== session.fileSize) {
+          throw new Error(`Assembled size ${file.size} does not match expected ${session.fileSize}.`);
         }
+        await fetch(`/api/vault/sessions/${session.id}/downloaded`, { method: 'POST' }).catch(() => {});
+        self.postMessage({
+          type: 'vault-download-done',
+          blob: null,
+          session,
+          previewBlob: null,
+          savedToDisk: false,
+          usedOpfs: true,
+        });
+      } else {
+        const blob = await assembleSessionBlob(session.id, session.totalChunks, session.mimeType);
+        const previewBlob = (await buildContiguousPrefixBlob(session.id, session.mimeType))?.blob ?? null;
         if (blob.size !== session.fileSize) {
           throw new Error(`Assembled size ${blob.size} does not match expected ${session.fileSize}.`);
         }

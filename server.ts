@@ -92,6 +92,7 @@ interface VaultSessionRecord {
   sourceType: 'disk' | 'drive-bridge';
   driveBridge?: DriveBridgeInfo;
   sseSubscribers: Set<Response>;
+  chunkWaiters: Set<() => void>;
 }
 
 const vaultSessions = new Map<string, VaultSessionRecord>();
@@ -153,6 +154,10 @@ async function purgeVaultSession(sessionId: string): Promise<boolean> {
       }
     }
     rec.sseSubscribers.clear();
+    for (const wake of rec.chunkWaiters) {
+      wake();
+    }
+    rec.chunkWaiters.clear();
   }
   const existed = vaultSessions.delete(sessionId);
   const dir = resolveVaultSessionDir(sessionId);
@@ -539,6 +544,7 @@ async function startServer() {
         completed,
         sourceType: 'disk',
         sseSubscribers: new Set(),
+        chunkWaiters: new Set(),
       };
 
       vaultSessions.set(requestedId, rec);
@@ -624,6 +630,7 @@ async function startServer() {
         sourceType: 'drive-bridge',
         driveBridge: { fileId, accessToken },
         sseSubscribers: new Set(),
+        chunkWaiters: new Set(),
       };
 
       vaultSessions.set(requestedId, rec);
@@ -756,6 +763,10 @@ async function startServer() {
       }
     }
 
+    for (const wake of rec.chunkWaiters) {
+      wake();
+    }
+
     notifyVaultSubscribers(rec, 'chunk-ready', {
       chunkIndex,
       uploadedChunks: rec.uploadedChunks.size,
@@ -872,6 +883,7 @@ async function startServer() {
     }
 
     const disposition = req.query.inline === '1' ? 'inline' : 'attachment';
+    const encodedName = encodeURIComponent(rec.fileName);
     const rangeHeader = req.header('range');
     let start = 0;
     let end = rec.fileSize - 1;
@@ -900,36 +912,57 @@ async function startServer() {
       }
     }
 
+    const applyDownloadHeaders = (byteLength: number) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', rec.mimeType || 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `${disposition}; filename="${rec.fileName}"; filename*=UTF-8''${encodedName}`
+      );
+      res.setHeader('Content-Length', String(byteLength));
+      if (isPartial) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${rec.fileSize}`);
+      }
+    };
+
     const contentLen = end - start + 1;
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Type', rec.mimeType || 'application/octet-stream');
-    res.setHeader('Content-Disposition', `${disposition}; filename="${rec.fileName}"`);
-    res.setHeader('Content-Length', String(contentLen));
-    if (isPartial) {
-      res.status(206);
-      res.setHeader('Content-Range', `bytes ${start}-${end}/${rec.fileSize}`);
-    }
 
     if (rec.driveBridge) {
+      const upstreamController = new AbortController();
+      req.on('close', () => upstreamController.abort());
       try {
+        const upstreamHeaders: Record<string, string> = {
+          Authorization: `Bearer ${rec.driveBridge.accessToken}`,
+        };
+        if (isPartial || start > 0 || end < rec.fileSize - 1) {
+          upstreamHeaders.Range = `bytes=${start}-${end}`;
+        }
         const upstream = await fetch(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rec.driveBridge.fileId)}?alt=media&supportsAllDrives=true`,
           {
-            headers: {
-              Authorization: `Bearer ${rec.driveBridge.accessToken}`,
-              Range: `bytes=${start}-${end}`,
-            },
+            headers: upstreamHeaders,
+            signal: upstreamController.signal,
           }
         );
-        if (!upstream.ok || !upstream.body) {
-          if (!res.headersSent) {
-            res.status(upstream.status || 502).json({ error: 'Google Drive upstream stream failed.' });
-          }
+        if (upstream.status === 401) {
+          res.status(401).json({
+            error: 'Google Drive authorization expired. Re-connect Google Drive and create a fresh link.',
+          });
           return;
         }
+        if (!upstream.ok || !upstream.body) {
+          res.status(upstream.status || 502).json({ error: 'Google Drive upstream stream failed.' });
+          return;
+        }
+        const headerLen = Number(upstream.headers.get('content-length') || contentLen);
+        applyDownloadHeaders(Number.isFinite(headerLen) && headerLen > 0 ? headerLen : contentLen);
         const stream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
         req.on('close', () => stream.destroy());
-        stream.pipe(res);
+        stream.on('error', () => {
+          if (!res.destroyed) res.destroy();
+        });
         stream.on('end', () => {
           if (!isPartial || end === rec.fileSize - 1) {
             rec.downloadCount += 1;
@@ -938,24 +971,63 @@ async function startServer() {
             }
           }
         });
-      } catch {
+        stream.pipe(res);
+      } catch (err) {
+        if ((err as Error).name === 'AbortError' || req.destroyed) return;
         if (!res.headersSent) {
           res.status(502).json({ error: 'Failed to stream Google Drive file.' });
+        } else if (!res.destroyed) {
+          res.destroy();
         }
       }
       return;
     }
 
-    if (!rec.completed) {
-      res.status(409).json({ error: 'Use parallel Receive tab to stream chunks live while upload is in progress.' });
-      return;
-    }
+    const waitForChunk = (chunkIndex: number): Promise<boolean> => {
+      if (rec.uploadedChunks.has(chunkIndex)) return Promise.resolve(true);
+      if (req.destroyed || res.destroyed || !vaultSessions.has(id) || Date.now() >= rec.expiresAt) {
+        return Promise.resolve(false);
+      }
+      return new Promise<boolean>((resolve) => {
+        const onWake = () => {
+          if (rec.uploadedChunks.has(chunkIndex)) {
+            cleanup();
+            resolve(true);
+          } else if (!vaultSessions.has(id) || Date.now() >= rec.expiresAt || req.destroyed || res.destroyed) {
+            cleanup();
+            resolve(false);
+          }
+        };
+        const onClose = () => {
+          cleanup();
+          resolve(false);
+        };
+        const timer = setInterval(onWake, 1000);
+        const cleanup = () => {
+          clearInterval(timer);
+          rec.chunkWaiters.delete(onWake);
+          req.off('close', onClose);
+        };
+        rec.chunkWaiters.add(onWake);
+        req.on('close', onClose);
+      });
+    };
+
+    applyDownloadHeaders(contentLen);
+    res.flushHeaders?.();
 
     try {
       const startChunk = Math.floor(start / rec.chunkSize);
       const endChunk = Math.floor(end / rec.chunkSize);
       for (let i = startChunk; i <= endChunk; i++) {
         if (req.destroyed || res.destroyed) return;
+        if (!rec.uploadedChunks.has(i)) {
+          const ready = await waitForChunk(i);
+          if (!ready || req.destroyed || res.destroyed) {
+            if (!res.destroyed) res.destroy();
+            return;
+          }
+        }
         const chunkPath = resolveVaultChunkPath(id, i);
         if (!chunkPath || !fs.existsSync(chunkPath)) {
           res.destroy(new Error('Missing chunk during assembly'));
@@ -980,6 +1052,8 @@ async function startServer() {
     } catch {
       if (!res.headersSent) {
         res.status(500).json({ error: 'Failed to stream vault file.' });
+      } else if (!res.destroyed) {
+        res.destroy();
       }
     }
   });
@@ -1183,6 +1257,9 @@ async function startServer() {
 
   // --- HTTP + WebSocket Server ---
   const server = http.createServer(app);
+  server.requestTimeout = 0;
+  server.headersTimeout = 0;
+  server.keepAliveTimeout = 65_000;
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_SINGLE_CHUNK_BYTES + 4096,

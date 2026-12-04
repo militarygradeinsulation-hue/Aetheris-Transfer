@@ -1,5 +1,6 @@
 import type { LaneMetrics, VaultSessionSummary } from '../types/transfer';
 import { getDriveStreamSource } from './googleDriveAuth';
+import { getOpfsDir, opfsFileName } from './idb';
 
 export interface VaultUploadOptions {
   sessionId: string;
@@ -201,16 +202,25 @@ export async function downloadFileFromVault(opts: {
               await writable.close();
             }
           })
-          .then(() => {
+          .then(async () => {
+            const sess = msg.session as VaultSessionSummary;
+            const type = sess.mimeType || 'application/octet-stream';
+            let blob: Blob | null = (msg.blob as Blob | null) ?? null;
+            let previewBlob = (msg.previewBlob as Blob | null) ?? null;
+            if (msg.usedOpfs) {
+              const dir = await getOpfsDir();
+              const fh = await dir.getFileHandle(opfsFileName(sess.id));
+              const opfsFile = await fh.getFile();
+              blob = new File([opfsFile.slice(0, sess.fileSize, type)], sess.fileName, { type });
+              previewBlob = blob;
+            }
             opts.signal.removeEventListener('abort', onAbort);
             worker.terminate();
-            const previewBlob = msg.previewBlob as Blob | null;
-            const sess = msg.session as VaultSessionSummary;
             const directDownloadUrl = msg.directBridge
               ? `/api/vault/sessions/${encodeURIComponent(sess.id)}/download`
               : null;
             resolve({
-              blob: (msg.blob as Blob | null) ?? null,
+              blob,
               session: sess,
               previewUrl: previewBlob ? URL.createObjectURL(previewBlob) : null,
               savedToDisk: Boolean(msg.savedToDisk),

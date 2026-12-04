@@ -728,22 +728,24 @@ export class P2PSenderEngine {
     this.pumpActive = true;
 
     try {
-      if (this.transport === 'webrtc') {
-        const workers = this.dataLanes.map((dc, laneIdx) => this.runWebRtcLaneWorker(dc, laneIdx));
-        await Promise.all(workers);
-      } else if (this.transport === 'ws-relay') {
-        const ok = await this.runWsRelayWorker();
-        if (!ok && !this.paused && !this.cancelled && this.pendingQueue.length > 0) {
-          this.transport = 'http-relay';
-          this.callbacks.onTransportChange?.('http-relay');
-          this.callbacks.onStatus(
-            'transferring',
-            'Continuing in background worker over encrypted HTTPS relay'
-          );
+      while (!this.paused && !this.cancelled && this.pendingQueue.length > 0) {
+        if (this.transport === 'webrtc') {
+          const workers = this.dataLanes.map((dc, laneIdx) => this.runWebRtcLaneWorker(dc, laneIdx));
+          await Promise.all(workers);
+        } else if (this.transport === 'ws-relay') {
+          const ok = await this.runWsRelayWorker();
+          if (!ok && !this.paused && !this.cancelled && this.pendingQueue.length > 0) {
+            this.transport = 'http-relay';
+            this.callbacks.onTransportChange?.('http-relay');
+            this.callbacks.onStatus(
+              'transferring',
+              'Continuing in background worker over encrypted HTTPS relay'
+            );
+            await this.runHttpWorkerRelay();
+          }
+        } else {
           await this.runHttpWorkerRelay();
         }
-      } else {
-        await this.runHttpWorkerRelay();
       }
 
       if (!this.paused && !this.cancelled && this.pendingQueue.length === 0) {
@@ -766,6 +768,9 @@ export class P2PSenderEngine {
       }
     } finally {
       this.pumpActive = false;
+      if (!this.paused && !this.cancelled && this.pendingQueue.length > 0) {
+        void this.pumpLanes();
+      }
     }
   }
 

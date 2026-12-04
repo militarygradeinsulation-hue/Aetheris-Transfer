@@ -146,6 +146,22 @@ function parseReceiveInput(raw: string): { sessionId: string; key: string | null
   return { sessionId: cleanId, key };
 }
 
+function triggerBrowserDownload(url: string, fileName: string): void {
+  if (typeof document === 'undefined') return;
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName || 'aetheris-download';
+    link.rel = 'noopener noreferrer';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => link.remove(), 1500);
+  } catch {
+    // User can still click the visible Download button
+  }
+}
+
 interface TransferConsoleProps {
   requestedTab?: ConsoleTab;
   onTabChange?: (tab: ConsoleTab) => void;
@@ -249,6 +265,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
   const receiverEngineRef = useRef<P2PReceiverEngine | null>(null);
   const vaultDownloadAbortRef = useRef<AbortController | null>(null);
+  const latestReceiveNameRef = useRef<string>('aetheris-download');
 
   // --- Vault Listing State ---
   const [vaultSessions, setVaultSessions] = useState<VaultSessionSummary[]>([]);
@@ -286,11 +303,11 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         .then((res) => {
           const detectedMode: TransferMode = res.ok ? 'vault' : 'p2p';
           setReceiveMode(detectedMode);
-          void startReceiving(detectedMode, rxId, key);
+          void startReceiving(detectedMode, rxId, key, false, true);
         })
         .catch(() => {
           setReceiveMode('p2p');
-          void startReceiving('p2p', rxId, key);
+          void startReceiving('p2p', rxId, key, false, true);
         });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -625,13 +642,21 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
 
   const supportsFileSystemAccess =
     typeof window !== 'undefined' &&
-    'showSaveFilePicker' in window;
+    'showSaveFilePicker' in window &&
+    (() => {
+      try {
+        return window.self === window.top;
+      } catch {
+        return false;
+      }
+    })();
 
   const startReceiving = async (
     overrideMode?: TransferMode,
     overrideSid?: string,
     overrideKey?: string | null,
-    promptForDiskSave = false
+    promptForDiskSave = false,
+    autoDownload = false
   ) => {
     const parsed = parseReceiveInput(overrideSid ?? receiveInput);
     const sid = parsed.sessionId;
@@ -667,12 +692,15 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
+        pickedHandle = null;
+        p2pWritable = null;
       }
     }
 
     resetReceiver();
     if (key) setReceiveKey(key);
     setReceiveMode(targetMode);
+    latestReceiveNameRef.current = `${sid}.bin`;
 
     if (targetMode === 'p2p') {
       setReceiveTransport('webrtc');
@@ -687,7 +715,10 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           },
           onTransportChange: (t) => setReceiveTransport(t),
           onSignalingChange: (ch) => setReceiveSignaling(ch),
-          onManifest: (manifest) => setReceiveManifest(manifest),
+          onManifest: (manifest) => {
+            latestReceiveNameRef.current = manifest.fileName;
+            setReceiveManifest(manifest);
+          },
           onMissingKey: () => setNeedsKeyUnlock(true),
           onProgress: (info) => setReceiveProgress(info),
           onComplete: ({ blob, savedToDisk: wroteDirect }) => {
@@ -704,6 +735,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 blob.type.startsWith('image/')
               ) {
                 setPreviewMediaUrl(url);
+              }
+              if (autoDownload) {
+                triggerBrowserDownload(url, latestReceiveNameRef.current);
               }
             }
           },
@@ -734,6 +768,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           saveFileHandle: pickedHandle,
           signal: controller.signal,
           onSession: (s) => {
+            latestReceiveNameRef.current = s.fileName;
             setReceiveManifest({
               sessionId: s.id,
               fileName: s.fileName,
@@ -786,7 +821,14 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             retriedChunks: 0,
           });
           setReceiveStatus('completed');
-          setReceiveDetail('Instant Google Drive Cloud Bridge ready — stream or download directly to your device');
+          setReceiveDetail(
+            result.session.sourceType === 'drive-bridge'
+              ? 'Instant Google Drive Cloud Bridge ready — stream or download directly to your device'
+              : 'Direct server stream ready — downloading directly to your device'
+          );
+          if (autoDownload) {
+            triggerBrowserDownload(result.directDownloadUrl, result.session.fileName);
+          }
         } else if (result.savedToDisk) {
           setSavedToDisk(true);
           setReceiveStatus('completed');
@@ -798,6 +840,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           if (result.previewUrl) setPreviewMediaUrl(result.previewUrl);
           setReceiveStatus('completed');
           setReceiveDetail('File decrypted, verified, and assembled locally');
+          if (autoDownload) {
+            triggerBrowserDownload(url, result.session.fileName);
+          }
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
@@ -835,7 +880,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
       }
     }
 
-    await startReceiving(receiveMode, undefined, cleanKey, streamDirectToDisk);
+    await startReceiving(receiveMode, undefined, cleanKey, streamDirectToDisk, true);
   };
 
   const handleLoadProgressivePreview = async () => {
@@ -1622,7 +1667,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => void startReceiving('p2p', undefined, undefined, streamDirectToDisk)}
+                  onClick={() => void startReceiving('p2p', undefined, undefined, streamDirectToDisk, true)}
                   className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer dark:bg-blue-600 dark:hover:bg-blue-500"
                 >
                   <Download className="h-4 w-4" />
@@ -1630,7 +1675,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                 </button>
                 <button
                   type="button"
-                  onClick={() => void startReceiving('vault', undefined, undefined, streamDirectToDisk)}
+                  onClick={() => void startReceiving('vault', undefined, undefined, streamDirectToDisk, true)}
                   className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                 >
                   <ShieldCheck className="h-4 w-4" />
@@ -1773,7 +1818,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       <CheckCircle2 className="h-4 w-4" />
                       <span>
                         {directDownloadUrl
-                          ? 'Cloud bridge active — stream directly to your device'
+                          ? 'Direct stream ready — click below if download did not start automatically'
                           : savedToDisk
                             ? 'All segments verified lossless and written directly to disk'
                             : 'All segments verified lossless'}
@@ -1849,7 +1894,9 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   {receiveStatus === 'error' ? 'Connection issue' : 'Establishing transfer session'}
                 </h4>
                 <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                  {receiveDetail || 'Connecting to signaling server and awaiting sender manifest…'}
+                  {receiveStatus === 'error'
+                    ? receiveError || receiveDetail || 'Unable to connect to transfer session.'
+                    : receiveDetail || 'Connecting to signaling server and awaiting sender manifest…'}
                 </p>
               </div>
             ) : (
@@ -1947,6 +1994,16 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       </td>
                       <td className="py-3.5 pl-4 text-right">
                         <div className="inline-flex items-center gap-2">
+                          {!s.encrypted && (
+                            <a
+                              href={`/api/vault/sessions/${encodeURIComponent(s.id)}/download`}
+                              download={s.fileName}
+                              className="inline-flex items-center gap-1 rounded-md bg-blue-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap dark:bg-blue-600 dark:hover:bg-blue-500"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>Download</span>
+                            </a>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -1955,6 +2012,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                               setReceiveKey(cachedKey);
                               setReceiveMode('vault');
                               switchTab('receive');
+                              void startReceiving('vault', s.id, cachedKey, streamDirectToDisk, true);
                             }}
                             className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                           >
