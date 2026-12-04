@@ -7,6 +7,7 @@ import {
   ExternalLink,
   File as FileIcon,
   FolderUp,
+  HardDrive,
   Lock,
   Pause,
   Play,
@@ -32,6 +33,13 @@ import {
   normalizeKeyString,
 } from '../utils/crypto';
 import { formatBytes, formatCountdown, formatDuration } from '../utils/format';
+import {
+  getDriveAccessToken,
+  isSafeExternalUrl,
+  signInWithGoogleDrive,
+  uploadBlobToGoogleDrive,
+  type DriveFileItem,
+} from '../utils/googleDriveAuth';
 import { clearSessionStorage, forgetLibraryEntry, listLibrary, type LibraryEntry } from '../utils/idb';
 import {
   downloadFileFromVault,
@@ -44,10 +52,11 @@ import {
   type ActiveTransport,
   type SaveFileWritable,
 } from '../utils/webrtcEngine';
+import { GoogleDrivePanel } from './GoogleDrivePanel';
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GB
 
-type ConsoleTab = 'send' | 'receive' | 'vault';
+type ConsoleTab = 'send' | 'receive' | 'vault' | 'drive';
 type ChunkSetting = number | 'auto';
 
 // Huge files: grow the chunk (power of two, max 16 MB) so the count stays under
@@ -208,6 +217,14 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
   const [receiveError, setReceiveError] = useState<string | null>(null);
   const [receiveManifest, setReceiveManifest] = useState<FileManifest | null>(null);
   const [receivedBlobUrl, setReceivedBlobUrl] = useState<string | null>(null);
+  const [receivedBlob, setReceivedBlob] = useState<Blob | null>(null);
+  const [confirmSaveToDrive, setConfirmSaveToDrive] = useState<boolean>(false);
+  const [driveSaving, setDriveSaving] = useState<boolean>(false);
+  const [driveSaveProgress, setDriveSaveProgress] = useState<{ uploaded: number; total: number } | null>(
+    null
+  );
+  const [driveSaveError, setDriveSaveError] = useState<string | null>(null);
+  const [driveSavedItem, setDriveSavedItem] = useState<DriveFileItem | null>(null);
   const [savedToDisk, setSavedToDisk] = useState<boolean>(false);
   const [streamDirectToDisk, setStreamDirectToDisk] = useState<boolean>(false);
   const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null);
@@ -531,6 +548,12 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     if (receivedBlobUrl) URL.revokeObjectURL(receivedBlobUrl);
     if (previewMediaUrl) URL.revokeObjectURL(previewMediaUrl);
     setReceivedBlobUrl(null);
+    setReceivedBlob(null);
+    setConfirmSaveToDrive(false);
+    setDriveSaving(false);
+    setDriveSaveProgress(null);
+    setDriveSaveError(null);
+    setDriveSavedItem(null);
     setSavedToDisk(false);
     setPreviewMediaUrl(null);
     setPreviewChunkCount(0);
@@ -624,6 +647,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             if (wroteDirect) {
               setSavedToDisk(true);
             } else if (blob) {
+              setReceivedBlob(blob);
               const url = URL.createObjectURL(blob);
               setReceivedBlobUrl(url);
               if (
@@ -694,6 +718,7 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
           setReceiveStatus('completed');
           setReceiveDetail('Verified file streamed directly to disk');
         } else if (result.blob) {
+          setReceivedBlob(result.blob);
           const url = URL.createObjectURL(result.blob);
           setReceivedBlobUrl(url);
           if (result.previewUrl) setPreviewMediaUrl(result.previewUrl);
@@ -769,6 +794,35 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     await fetchVaultSessions();
   };
 
+  const handleConfirmedSaveToDrive = async () => {
+    if (!receivedBlob || !receiveManifest) return;
+    setDriveSaving(true);
+    setDriveSaveError(null);
+    setDriveSaveProgress({ uploaded: 0, total: receivedBlob.size });
+    try {
+      let token = getDriveAccessToken();
+      if (!token) {
+        const authResult = await signInWithGoogleDrive();
+        token = authResult.accessToken;
+      }
+      const saved = await uploadBlobToGoogleDrive(
+        token,
+        receiveManifest.fileName,
+        receiveManifest.mimeType || receivedBlob.type || 'application/octet-stream',
+        receivedBlob,
+        (uploaded, total) => setDriveSaveProgress({ uploaded, total })
+      );
+      setDriveSavedItem(saved);
+      setConfirmSaveToDrive(false);
+    } catch (err) {
+      setDriveSaveError(
+        err instanceof Error ? err.message : 'Failed to upload file to Google Drive.'
+      );
+    } finally {
+      setDriveSaving(false);
+    }
+  };
+
   const sendPct = useMemo(() => {
     if (sendProgress.totalBytes <= 0) return 0;
     return Math.min(100, Math.round((sendProgress.bytesTransferred / sendProgress.totalBytes) * 100));
@@ -838,6 +892,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
             }`}
           >
             Active Vault
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab('drive')}
+            className={`rounded-md px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'drive'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Google Drive
           </button>
         </div>
 
@@ -914,6 +979,19 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                   </p>
                 </div>
               )}
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+              <span>Need a file stored in Google Drive?</span>
+              <button
+                type="button"
+                disabled={sendStatus !== 'idle' && sendStatus !== 'error'}
+                onClick={() => switchTab('drive')}
+                className="inline-flex items-center gap-1.5 font-medium text-blue-700 hover:text-blue-800 hover:underline disabled:opacity-50 cursor-pointer"
+              >
+                <HardDrive className="h-3.5 w-3.5" />
+                <span>Import a file from Google Drive</span>
+              </button>
             </div>
 
             {/* Transfer Configuration */}
@@ -1606,14 +1684,45 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       </span>
                     </div>
                     {receivedBlobUrl && (
-                      <a
-                        href={receivedBlobUrl}
-                        download={receiveManifest.fileName}
-                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap"
-                      >
-                        <Download className="h-4 w-4" />
-                        <span>Save Verified File ({formatBytes(receiveManifest.fileSize)})</span>
-                      </a>
+                      <div className="space-y-2.5">
+                        <a
+                          href={receivedBlobUrl}
+                          download={receiveManifest.fileName}
+                          className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          <Download className="h-4 w-4" />
+                          <span>Save Verified File ({formatBytes(receiveManifest.fileSize)})</span>
+                        </a>
+                        {receivedBlob && !driveSavedItem && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDriveSaveError(null);
+                              setConfirmSaveToDrive(true);
+                            }}
+                            className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                          >
+                            <HardDrive className="h-4 w-4 text-blue-700" />
+                            <span>Save to Google Drive</span>
+                          </button>
+                        )}
+                        {driveSavedItem && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800">
+                            <span className="font-medium">Saved &ldquo;{driveSavedItem.name}&rdquo; to Google Drive</span>
+                            {isSafeExternalUrl(driveSavedItem.webViewLink) && (
+                              <a
+                                href={driveSavedItem.webViewLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-emerald-900 underline"
+                              >
+                                <span>Open in Drive</span>
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
@@ -1761,6 +1870,87 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB 4: GOOGLE DRIVE */}
+      {activeTab === 'drive' && (
+        <GoogleDrivePanel
+          onSendFileFromDrive={(file) => {
+            resetSender();
+            handleSelectFile(file);
+            switchTab('send');
+          }}
+        />
+      )}
+
+      {/* Confirmation dialog before saving a received file to Google Drive */}
+      {confirmSaveToDrive && receiveManifest && receivedBlob && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 px-4"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg">
+            <h4 className="text-base font-semibold text-slate-900">
+              Save received file to Google Drive?
+            </h4>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600">
+              Confirm uploading <span className="font-medium text-slate-900">{receiveManifest.fileName}</span> (
+              {formatBytes(receivedBlob.size)}) to your connected Google Drive account.
+            </p>
+
+            {driveSaving && driveSaveProgress && (
+              <div className="mt-4 rounded-lg border border-blue-200 bg-blue-50/60 p-3">
+                <div className="flex items-center justify-between text-xs font-medium text-slate-800">
+                  <span>Uploading to Google Drive…</span>
+                  <span className="font-mono tabular-nums">
+                    {driveSaveProgress.total > 0
+                      ? `${Math.min(100, Math.round((driveSaveProgress.uploaded / driveSaveProgress.total) * 100))}%`
+                      : formatBytes(driveSaveProgress.uploaded)}
+                  </span>
+                </div>
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-blue-100">
+                  <div
+                    className="h-full bg-blue-700 transition-all duration-150"
+                    style={{
+                      width: `${
+                        driveSaveProgress.total > 0
+                          ? Math.min(100, Math.round((driveSaveProgress.uploaded / driveSaveProgress.total) * 100))
+                          : 35
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {driveSaveError && (
+              <div className="mt-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>{driveSaveError}</span>
+              </div>
+            )}
+
+            <div className="mt-5 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={driveSaving}
+                onClick={() => setConfirmSaveToDrive(false)}
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={driveSaving}
+                onClick={() => void handleConfirmedSaveToDrive()}
+                className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              >
+                {driveSaving ? 'Uploading…' : 'Confirm Upload to Drive'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

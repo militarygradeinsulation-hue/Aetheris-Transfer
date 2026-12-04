@@ -5,7 +5,7 @@ import { SpeedCalculator } from './components/SpeedCalculator';
 import { TransferConsole } from './components/TransferConsole';
 
 export default function App() {
-  const [requestedTab, setRequestedTab] = useState<'send' | 'receive' | 'vault'>('send');
+  const [requestedTab, setRequestedTab] = useState<'send' | 'receive' | 'vault' | 'drive'>('send');
 
   const jumpToSend = () => {
     setRequestedTab('send');
