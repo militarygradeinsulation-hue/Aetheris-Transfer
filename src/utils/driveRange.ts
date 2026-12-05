@@ -88,11 +88,12 @@ export async function fetchDriveByteRange(
         );
       }
 
-      const buf = await res.arrayBuffer();
-      const slice =
-        res.status === 200 && buf.byteLength >= clampedEnd
-          ? buf.slice(clampedStart, clampedEnd)
-          : buf;
+      // Reject a server that ignores Range before consuming a large response.
+      if (res.status !== 206 && !(res.status === 200 && clampedStart === 0 && clampedEnd === source.fileSize)) {
+        await res.body?.cancel();
+        throw new Error('Google Drive did not honor the requested byte range.');
+      }
+      const slice = await res.arrayBuffer();
 
       if (slice.byteLength !== expectedLength) {
         throw new Error(
