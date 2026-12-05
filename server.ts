@@ -1,10 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
@@ -98,6 +97,284 @@ interface VaultSessionRecord {
 const vaultSessions = new Map<string, VaultSessionRecord>();
 const completedFingerprintMap = new Map<string, string>();
 
+const BRIDGE_ID_RE = /^drv-[a-f0-9]{12}$/;
+const DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{5,128}$/;
+
+interface DriveGatewaySession {
+  id: string;
+  secretHash: Buffer;
+  ownerEmail: string;
+  accessToken: string;
+  allowedOrigins: Set<string>;
+  createdAt: number;
+  expiresAt: number;
+}
+
+const driveGatewaySessions = new Map<string, DriveGatewaySession>();
+
+const GATEWAY_EXPORT_MAP: Record<string, { mimeType: string; ext: string }> = {
+  'application/vnd.google-apps.document': {
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ext: '.docx',
+  },
+  'application/vnd.google-apps.spreadsheet': {
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ext: '.xlsx',
+  },
+  'application/vnd.google-apps.presentation': {
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    ext: '.pptx',
+  },
+  'application/vnd.google-apps.drawing': {
+    mimeType: 'image/png',
+    ext: '.png',
+  },
+};
+
+function normalizeAllowedOrigin(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const isLocalHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (parsed.protocol !== 'https:' && !isLocalHttp) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function purgeDriveGatewaySession(bridgeId: string): boolean {
+  const rec = driveGatewaySessions.get(bridgeId);
+  if (rec) {
+    rec.accessToken = '';
+  }
+  return driveGatewaySessions.delete(bridgeId);
+}
+
+function sha256Buffer(value: string): Buffer {
+  return crypto.createHash('sha256').update(value, 'utf8').digest();
+}
+
+function verifyBearerSecret(authHeader: string, expectedHash: Buffer): boolean {
+  if (!authHeader.startsWith('Bearer ')) return false;
+  const token = authHeader.slice(7).trim();
+  if (!token) return false;
+  const providedHash = sha256Buffer(token);
+  return providedHash.length === expectedHash.length && crypto.timingSafeEqual(providedHash, expectedHash);
+}
+
+function headerSafeFileName(name: string): string {
+  return (sanitizeFileName(name) || 'aetheris-file.bin').replace(/["\\]/g, '_');
+}
+
+function pipeDriveMediaToResponse(opts: {
+  req: Request;
+  res: Response;
+  url: string;
+  accessToken: string;
+  rangeHeader?: string;
+  mimeType: string;
+  fileName: string;
+  disposition: 'inline' | 'attachment';
+  totalSize?: number;
+  rangeStart?: number;
+  rangeEnd?: number;
+  isPartial?: boolean;
+  onAuthExpired?: () => void;
+  onComplete?: () => void;
+}): void {
+  const {
+    req,
+    res,
+    accessToken,
+    rangeHeader,
+    mimeType,
+    fileName,
+    disposition,
+    totalSize = 0,
+    rangeStart = 0,
+    rangeEnd = 0,
+    isPartial = false,
+    onAuthExpired,
+    onComplete,
+  } = opts;
+
+  let activeUpstreamReq: http.ClientRequest | null = null;
+  let activeUpstreamRes: http.IncomingMessage | null = null;
+  let closedByClient = false;
+
+  const abortUpstream = () => {
+    closedByClient = true;
+    activeUpstreamReq?.destroy();
+    activeUpstreamRes?.destroy();
+  };
+
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortUpstream();
+    }
+  });
+
+  const openHop = (targetUrl: string, hopsLeft: number, includeAuth: boolean) => {
+    if (closedByClient || res.destroyed) return;
+    let parsed: URL;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      if (!res.headersSent) res.status(502).json({ error: 'Invalid Google Drive redirect URL.' });
+      return;
+    }
+
+    const headers: Record<string, string> = {
+      'Accept-Encoding': 'identity',
+    };
+    if (includeAuth) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
+    if (rangeHeader) {
+      headers.Range = rangeHeader;
+    }
+
+    const upstreamReq = https.request(
+      parsed,
+      {
+        method: 'GET',
+        headers,
+        timeout: 0,
+      },
+      (upstreamRes) => {
+        activeUpstreamRes = upstreamRes;
+        const status = upstreamRes.statusCode ?? 502;
+
+        if (
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+          upstreamRes.headers.location &&
+          hopsLeft > 0
+        ) {
+          upstreamRes.resume();
+          const nextUrl = new URL(upstreamRes.headers.location, parsed).toString();
+          const nextHost = new URL(nextUrl).hostname;
+          const keepAuth = nextHost.endsWith('.googleapis.com') || nextHost === 'googleapis.com';
+          openHop(nextUrl, hopsLeft - 1, keepAuth);
+          return;
+        }
+
+        if (status === 401) {
+          upstreamRes.resume();
+          onAuthExpired?.();
+          if (!res.headersSent) {
+            res.status(401).json({
+              error: 'Google Drive authorization expired. Re-connect Google Drive and create a fresh link.',
+            });
+          }
+          return;
+        }
+
+        if (status < 200 || status >= 300) {
+          const chunks: Buffer[] = [];
+          let collected = 0;
+          upstreamRes.on('data', (chunk: Buffer) => {
+            if (collected < 8192) {
+              chunks.push(chunk);
+              collected += chunk.length;
+            }
+          });
+          upstreamRes.on('end', () => {
+            if (res.headersSent) return;
+            let message = `Google Drive upstream stream failed (${status}).`;
+            try {
+              const parsedErr = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              if (parsedErr?.error?.message) message = parsedErr.error.message;
+            } catch {
+              // ignore non-JSON error body
+            }
+            res.status(status).json({ error: message });
+          });
+          return;
+        }
+
+        if (closedByClient || res.destroyed) {
+          upstreamRes.destroy();
+          return;
+        }
+
+        const safeName = headerSafeFileName(fileName);
+        const encodedName = encodeURIComponent(safeName);
+        const upstreamEncoding = (upstreamRes.headers['content-encoding'] || '').toLowerCase();
+        const isIdentity = !upstreamEncoding || upstreamEncoding === 'identity';
+        const rawUpstreamLen = Number(upstreamRes.headers['content-length'] || 0);
+        const expectedPartialLen = isPartial && totalSize > 0 ? rangeEnd - rangeStart + 1 : 0;
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Type', mimeType || 'application/octet-stream');
+        res.setHeader(
+          'Content-Disposition',
+          `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodedName}`
+        );
+
+        if (isPartial && totalSize > 0 && status === 206) {
+          res.status(206);
+          res.setHeader(
+            'Content-Range',
+            upstreamRes.headers['content-range'] || `bytes ${rangeStart}-${rangeEnd}/${totalSize}`
+          );
+          if (isIdentity && rawUpstreamLen > 0) {
+            res.setHeader('Content-Length', String(rawUpstreamLen));
+          } else if (isIdentity && expectedPartialLen > 0) {
+            res.setHeader('Content-Length', String(expectedPartialLen));
+          }
+        } else if (isIdentity && rawUpstreamLen > 0) {
+          res.setHeader('Content-Length', String(rawUpstreamLen));
+        } else if (isIdentity && totalSize > 0 && !isPartial) {
+          res.setHeader('Content-Length', String(totalSize));
+        }
+
+        if (req.method === 'HEAD') {
+          upstreamRes.destroy();
+          res.end();
+          return;
+        }
+
+        res.flushHeaders?.();
+
+        let streamFailed = false;
+        upstreamRes.on('error', () => {
+          streamFailed = true;
+          if (!res.destroyed) res.destroy();
+        });
+        upstreamRes.on('end', () => {
+          if (!streamFailed && !closedByClient && !res.destroyed) {
+            onComplete?.();
+          }
+        });
+        upstreamRes.pipe(res);
+      }
+    );
+
+    activeUpstreamReq = upstreamReq;
+    upstreamReq.setTimeout(0);
+    upstreamReq.on('error', () => {
+      if (closedByClient || res.destroyed) return;
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Failed to stream Google Drive file.' });
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    });
+    upstreamReq.end();
+  };
+
+  openHop(opts.url, 5, true);
+}
+
 function fingerprintKey(fileHash: string, fileSize: number): string {
   return `${fileHash}:${fileSize}`;
 }
@@ -167,12 +444,17 @@ async function purgeVaultSession(sessionId: string): Promise<boolean> {
   return existed;
 }
 
-// Background automatic deletion sweeper for expired ephemeral vault sessions
+// Background automatic deletion sweeper for expired ephemeral vault & gateway sessions
 const sweeper = setInterval(() => {
   const now = Date.now();
   for (const [id, rec] of vaultSessions.entries()) {
     if (now >= rec.expiresAt) {
       void purgeVaultSession(id);
+    }
+  }
+  for (const [bridgeId, bridgeRec] of driveGatewaySessions.entries()) {
+    if (now >= bridgeRec.expiresAt) {
+      purgeDriveGatewaySession(bridgeId);
     }
   }
 }, 15_000);
@@ -287,6 +569,39 @@ async function startServer() {
   }));
 
   app.use(express.json({ limit: '2mb' }));
+
+  // Validated CORS for capability-URL vault transfers, public metadata, and ecosystem APIs
+  app.use((req, res, next) => {
+    const reqPath = req.path;
+    const isCrossOriginCapabilityRoute =
+      /^\/api\/vault\/sessions\/[^/]+(?:\/(?:download|events|chunks\/\d+|downloaded))?$/.test(reqPath) ||
+      /^\/api\/v1\//.test(reqPath) ||
+      reqPath === '/api/health' ||
+      reqPath === '/api/ice-config';
+
+    if (!isCrossOriginCapabilityRoute) {
+      next();
+      return;
+    }
+
+    const origin = normalizeAllowedOrigin(req.header('origin'));
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Range, X-Chunk-Hash');
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Accept-Ranges, Content-Disposition'
+      );
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   // --- Health & Telemetry ---
   app.get('/api/health', async (_req: Request, res: Response) => {
@@ -810,29 +1125,19 @@ async function startServer() {
       }
       const start = chunkIndex * rec.chunkSize;
       const endInclusive = Math.min(rec.fileSize, start + rec.chunkSize) - 1;
-      try {
-        const upstream = await fetch(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rec.driveBridge.fileId)}?alt=media&supportsAllDrives=true`,
-          {
-            headers: {
-              Authorization: `Bearer ${rec.driveBridge.accessToken}`,
-              Range: `bytes=${start}-${endInclusive}`,
-            },
-          }
-        );
-        if (!upstream.ok || !upstream.body) {
-          res.status(upstream.status || 502).json({ error: 'Drive upstream range stream failed.' });
-          return;
-        }
-        res.setHeader('Content-Type', 'application/octet-stream');
-        const len = endInclusive - start + 1;
-        res.setHeader('Content-Length', String(len));
-        Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream).pipe(res);
-      } catch {
-        if (!res.headersSent) {
-          res.status(502).json({ error: 'Failed to stream chunk from Google Drive.' });
-        }
-      }
+      const len = endInclusive - start + 1;
+      pipeDriveMediaToResponse({
+        req,
+        res,
+        url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rec.driveBridge.fileId)}?alt=media&supportsAllDrives=true`,
+        accessToken: rec.driveBridge.accessToken,
+        rangeHeader: `bytes=${start}-${endInclusive}`,
+        mimeType: 'application/octet-stream',
+        fileName: `${rec.fileName}.chunk-${chunkIndex}`,
+        disposition: 'attachment',
+        totalSize: len,
+        isPartial: false,
+      });
       return;
     }
 
@@ -912,13 +1217,15 @@ async function startServer() {
       }
     }
 
+    const safeName = headerSafeFileName(rec.fileName);
     const applyDownloadHeaders = (byteLength: number) => {
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Accel-Buffering', 'no');
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', rec.mimeType || 'application/octet-stream');
       res.setHeader(
         'Content-Disposition',
-        `${disposition}; filename="${rec.fileName}"; filename*=UTF-8''${encodedName}`
+        `${disposition}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`
       );
       res.setHeader('Content-Length', String(byteLength));
       if (isPartial) {
@@ -930,56 +1237,36 @@ async function startServer() {
     const contentLen = end - start + 1;
 
     if (rec.driveBridge) {
-      const upstreamController = new AbortController();
-      req.on('close', () => upstreamController.abort());
-      try {
-        const upstreamHeaders: Record<string, string> = {
-          Authorization: `Bearer ${rec.driveBridge.accessToken}`,
-        };
-        if (isPartial || start > 0 || end < rec.fileSize - 1) {
-          upstreamHeaders.Range = `bytes=${start}-${end}`;
-        }
-        const upstream = await fetch(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rec.driveBridge.fileId)}?alt=media&supportsAllDrives=true`,
-          {
-            headers: upstreamHeaders,
-            signal: upstreamController.signal,
-          }
-        );
-        if (upstream.status === 401) {
-          res.status(401).json({
-            error: 'Google Drive authorization expired. Re-connect Google Drive and create a fresh link.',
-          });
-          return;
-        }
-        if (!upstream.ok || !upstream.body) {
-          res.status(upstream.status || 502).json({ error: 'Google Drive upstream stream failed.' });
-          return;
-        }
-        const headerLen = Number(upstream.headers.get('content-length') || contentLen);
-        applyDownloadHeaders(Number.isFinite(headerLen) && headerLen > 0 ? headerLen : contentLen);
-        const stream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
-        req.on('close', () => stream.destroy());
-        stream.on('error', () => {
-          if (!res.destroyed) res.destroy();
-        });
-        stream.on('end', () => {
+      const rangeStr =
+        isPartial || start > 0 || end < rec.fileSize - 1 ? `bytes=${start}-${end}` : undefined;
+      pipeDriveMediaToResponse({
+        req,
+        res,
+        url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rec.driveBridge.fileId)}?alt=media&supportsAllDrives=true`,
+        accessToken: rec.driveBridge.accessToken,
+        rangeHeader: rangeStr,
+        mimeType: rec.mimeType || 'application/octet-stream',
+        fileName: safeName,
+        disposition,
+        totalSize: rec.fileSize,
+        rangeStart: start,
+        rangeEnd: end,
+        isPartial,
+        onComplete: () => {
           if (!isPartial || end === rec.fileSize - 1) {
             rec.downloadCount += 1;
             if (rec.burnAfterDownload && !isPartial) {
               void purgeVaultSession(id);
             }
           }
-        });
-        stream.pipe(res);
-      } catch (err) {
-        if ((err as Error).name === 'AbortError' || req.destroyed) return;
-        if (!res.headersSent) {
-          res.status(502).json({ error: 'Failed to stream Google Drive file.' });
-        } else if (!res.destroyed) {
-          res.destroy();
-        }
-      }
+        },
+      });
+      return;
+    }
+
+    if (req.method === 'HEAD') {
+      applyDownloadHeaders(contentLen);
+      res.end();
       return;
     }
 
@@ -1066,6 +1353,351 @@ async function startServer() {
     }
     const deleted = await purgeVaultSession(id);
     res.json({ deleted, id });
+  });
+
+  // --- Authenticated Cross-Website Google Drive Gateway (strict origin + bearer secret, RAM-only) ---
+  app.post('/api/bridge/drive/session', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.header('authorization') || '';
+      const accessToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!accessToken) {
+        res.status(401).json({ error: 'Google OAuth 2.0 bearer token is required.' });
+        return;
+      }
+
+      const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!userRes.ok) {
+        res.status(401).json({ error: 'Google OAuth 2.0 token could not be verified.' });
+        return;
+      }
+      const userInfo = (await userRes.json()) as { email?: string };
+      const ownerEmail = typeof userInfo.email === 'string' ? userInfo.email.trim() : '';
+      if (!ownerEmail) {
+        res.status(401).json({ error: 'Unable to determine Google account email for bridge session.' });
+        return;
+      }
+
+      const body = req.body ?? {};
+      const rawOrigins: unknown[] = Array.isArray(body.allowedOrigins) ? body.allowedOrigins : [];
+      const allowedOrigins = new Set<string>();
+      for (const candidate of rawOrigins.slice(0, 20)) {
+        const norm = normalizeAllowedOrigin(candidate);
+        if (norm) allowedOrigins.add(norm);
+      }
+
+      const ownOrigin = normalizeAllowedOrigin(req.header('origin') || `${req.protocol}://${req.get('host') || ''}`);
+      if (ownOrigin) {
+        allowedOrigins.add(ownOrigin);
+      }
+      if (allowedOrigins.size === 0) {
+        res.status(400).json({ error: 'At least one valid HTTPS or localhost origin is required.' });
+        return;
+      }
+
+      const ttlSeconds = Math.min(86400, Math.max(60, Number(body.ttlSeconds || 3600)));
+      const bridgeId = `drv-${crypto.randomBytes(6).toString('hex')}`;
+      const bridgeSecret = crypto.randomBytes(24).toString('base64url');
+      const now = Date.now();
+
+      const rec: DriveGatewaySession = {
+        id: bridgeId,
+        secretHash: sha256Buffer(bridgeSecret),
+        ownerEmail,
+        accessToken,
+        allowedOrigins,
+        createdAt: now,
+        expiresAt: now + ttlSeconds * 1000,
+      };
+      driveGatewaySessions.set(bridgeId, rec);
+
+      res.status(201).json({
+        bridgeId,
+        bridgeSecret,
+        ownerEmail,
+        allowedOrigins: Array.from(allowedOrigins),
+        expiresAt: rec.expiresAt,
+        gatewayBasePath: `/api/bridge/drive/${bridgeId}`,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to provision cross-website Google Drive gateway.' });
+    }
+  });
+
+  app.use('/api/bridge/drive/:bridgeId', (req: Request, res: Response, next) => {
+    const bridgeId = req.params.bridgeId;
+    if (!BRIDGE_ID_RE.test(bridgeId)) {
+      res.status(400).json({ error: 'Invalid Drive bridge ID.' });
+      return;
+    }
+    const rec = driveGatewaySessions.get(bridgeId);
+    if (!rec || Date.now() >= rec.expiresAt) {
+      if (rec) purgeDriveGatewaySession(bridgeId);
+      res.status(404).json({ error: 'Drive bridge session not found or expired.' });
+      return;
+    }
+
+    const requestOrigin = req.header('origin');
+    if (requestOrigin) {
+      const normOrigin = normalizeAllowedOrigin(requestOrigin);
+      const serverSelfOrigin = normalizeAllowedOrigin(`${req.protocol}://${req.get('host') || ''}`);
+      const isPermitted =
+        Boolean(normOrigin) && (rec.allowedOrigins.has(normOrigin!) || normOrigin === serverSelfOrigin);
+
+      if (!isPermitted) {
+        res.status(403).json({ error: 'Origin is not permitted for this Google Drive gateway.' });
+        return;
+      }
+
+      res.setHeader('Access-Control-Allow-Origin', normOrigin!);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Range');
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Accept-Ranges, Content-Disposition'
+      );
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    if (!verifyBearerSecret(req.header('authorization') || '', rec.secretHash)) {
+      res.status(401).json({ error: 'Valid Drive gateway bearer secret is required.' });
+      return;
+    }
+
+    (req as Request & { driveGateway?: DriveGatewaySession }).driveGateway = rec;
+    next();
+  });
+
+  app.patch('/api/bridge/drive/:bridgeId/token', async (req: Request, res: Response) => {
+    const rec = (req as Request & { driveGateway?: DriveGatewaySession }).driveGateway;
+    if (!rec) {
+      res.status(404).json({ error: 'Drive bridge session not found.' });
+      return;
+    }
+    const nextToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+    if (!nextToken) {
+      res.status(400).json({ error: 'New Google OAuth 2.0 accessToken is required.' });
+      return;
+    }
+    try {
+      const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${nextToken}` },
+      });
+      if (!userRes.ok) {
+        res.status(401).json({ error: 'Replacement Google OAuth token is invalid.' });
+        return;
+      }
+      const userInfo = (await userRes.json()) as { email?: string };
+      if (!userInfo.email || userInfo.email.toLowerCase() !== rec.ownerEmail.toLowerCase()) {
+        res.status(403).json({ error: 'Replacement token belongs to a different Google account.' });
+        return;
+      }
+      rec.accessToken = nextToken;
+      res.json({ ok: true, ownerEmail: rec.ownerEmail });
+    } catch {
+      res.status(502).json({ error: 'Unable to verify replacement Google OAuth token.' });
+    }
+  });
+
+  app.get('/api/bridge/drive/:bridgeId/files', async (req: Request, res: Response) => {
+    const rec = (req as Request & { driveGateway?: DriveGatewaySession }).driveGateway;
+    if (!rec) {
+      res.status(404).json({ error: 'Drive bridge session not found.' });
+      return;
+    }
+
+    try {
+      const searchQ = typeof req.query.q === 'string' ? req.query.q.slice(0, 200).trim() : '';
+      const qParts = ['trashed = false', "mimeType != 'application/vnd.google-apps.folder'"];
+      if (searchQ) {
+        const escaped = searchQ.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        qParts.push(`name contains '${escaped}'`);
+      }
+
+      const pageSize = Math.min(50, Math.max(1, Number(req.query.pageSize || 25) || 25));
+      const params = new URLSearchParams({
+        pageSize: String(pageSize),
+        orderBy: 'modifiedTime desc',
+        fields: 'nextPageToken, files(id, name, mimeType, size, modifiedTime, webViewLink)',
+        q: qParts.join(' and '),
+        supportsAllDrives: 'true',
+        includeItemsFromAllDrives: 'true',
+      });
+      if (typeof req.query.pageToken === 'string' && req.query.pageToken.trim()) {
+        params.set('pageToken', req.query.pageToken.trim());
+      }
+
+      const upstream = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${rec.accessToken}` },
+      });
+      if (!upstream.ok) {
+        const errBody = await upstream.json().catch(() => null);
+        res.status(upstream.status).json({
+          error: errBody?.error?.message || 'Google Drive file listing failed.',
+        });
+        return;
+      }
+      const data = (await upstream.json()) as { files?: unknown[]; nextPageToken?: string };
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ownerEmail: rec.ownerEmail,
+        files: Array.isArray(data.files) ? data.files : [],
+        nextPageToken: data.nextPageToken,
+      });
+    } catch {
+      res.status(502).json({ error: 'Failed to query Google Drive.' });
+    }
+  });
+
+  app.get('/api/bridge/drive/:bridgeId/files/:fileId/meta', async (req: Request, res: Response) => {
+    const rec = (req as Request & { driveGateway?: DriveGatewaySession }).driveGateway;
+    const fileId = req.params.fileId;
+    if (!rec || !DRIVE_FILE_ID_RE.test(fileId)) {
+      res.status(400).json({ error: 'Invalid Drive file ID.' });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,size,modifiedTime,webViewLink&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${rec.accessToken}` } }
+      );
+      if (!upstream.ok) {
+        const errBody = await upstream.json().catch(() => null);
+        res.status(upstream.status).json({
+          error: errBody?.error?.message || 'Failed to read Google Drive file metadata.',
+        });
+        return;
+      }
+      const file = await upstream.json();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ownerEmail: rec.ownerEmail, file });
+    } catch {
+      res.status(502).json({ error: 'Failed to inspect Google Drive file.' });
+    }
+  });
+
+  app.get('/api/bridge/drive/:bridgeId/files/:fileId/extract', async (req: Request, res: Response) => {
+    const rec = (req as Request & { driveGateway?: DriveGatewaySession }).driveGateway;
+    const fileId = req.params.fileId;
+    if (!rec || !DRIVE_FILE_ID_RE.test(fileId)) {
+      res.status(400).json({ error: 'Invalid Drive file ID.' });
+      return;
+    }
+
+    const upstreamController = new AbortController();
+    req.on('close', () => upstreamController.abort());
+
+    try {
+      const metaRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,size&supportsAllDrives=true`,
+        {
+          headers: { Authorization: `Bearer ${rec.accessToken}` },
+          signal: upstreamController.signal,
+        }
+      );
+      if (!metaRes.ok) {
+        const errBody = await metaRes.json().catch(() => null);
+        res.status(metaRes.status).json({
+          error: errBody?.error?.message || 'Failed to access Google Drive file.',
+        });
+        return;
+      }
+
+      const meta = (await metaRes.json()) as {
+        id: string;
+        name: string;
+        mimeType?: string;
+        size?: string;
+      };
+      const rawMime = meta.mimeType || 'application/octet-stream';
+      const exportTarget = GATEWAY_EXPORT_MAP[rawMime];
+      const disposition = req.query.inline === '1' ? 'inline' : 'attachment';
+
+      if (exportTarget) {
+        const baseName = headerSafeFileName(meta.name || 'document');
+        const outName = baseName.toLowerCase().endsWith(exportTarget.ext)
+          ? baseName
+          : `${baseName}${exportTarget.ext}`;
+        const exportUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          fileId
+        )}/export?mimeType=${encodeURIComponent(exportTarget.mimeType)}`;
+        pipeDriveMediaToResponse({
+          req,
+          res,
+          url: exportUrl,
+          accessToken: rec.accessToken,
+          mimeType: exportTarget.mimeType,
+          fileName: outName,
+          disposition,
+        });
+        return;
+      }
+
+      const safeName = headerSafeFileName(meta.name || 'drive-file.bin');
+      const totalSize = Number(meta.size || 0);
+      const rangeHeader = req.header('range');
+      let start = 0;
+      let end = totalSize > 0 ? totalSize - 1 : 0;
+      let isPartial = false;
+
+      if (totalSize > 0 && rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+        const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/i, '').split('-');
+        if (rawStart === '' && rawEnd !== '') {
+          const suffix = Number(rawEnd);
+          if (Number.isFinite(suffix) && suffix > 0) {
+            start = Math.max(0, totalSize - suffix);
+            isPartial = true;
+          }
+        } else {
+          const parsedStart = Number(rawStart || 0);
+          const parsedEnd = rawEnd ? Number(rawEnd) : totalSize - 1;
+          if (Number.isFinite(parsedStart) && parsedStart >= 0 && parsedStart < totalSize) {
+            start = parsedStart;
+            end = Math.min(totalSize - 1, Number.isFinite(parsedEnd) ? parsedEnd : totalSize - 1);
+            if (end < start) {
+              res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+              return;
+            }
+            isPartial = true;
+          }
+        }
+      }
+
+      pipeDriveMediaToResponse({
+        req,
+        res,
+        url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+        accessToken: rec.accessToken,
+        rangeHeader: isPartial ? `bytes=${start}-${end}` : undefined,
+        mimeType: rawMime,
+        fileName: safeName,
+        disposition,
+        totalSize,
+        rangeStart: start,
+        rangeEnd: end,
+        isPartial,
+      });
+    } catch (err) {
+      if ((err as Error).name === 'AbortError' || req.destroyed) return;
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Failed to stream extracted Google Drive file.' });
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    }
+  });
+
+  app.delete('/api/bridge/drive/:bridgeId', (req: Request, res: Response) => {
+    const bridgeId = req.params.bridgeId;
+    const deleted = purgeDriveGatewaySession(bridgeId);
+    res.json({ deleted, bridgeId });
   });
 
   // --- HTTPS SSE + POST Room Signaling & Relay Fallback ---

@@ -30,43 +30,338 @@ export const DRIVE_SCOPES = [
   'https://www.googleapis.com/auth/drive.scripts',
 ] as const;
 
+export const PREFERRED_DRIVE_EMAIL = 'aisystemsarchitect@gmail.com';
+
 const app: FirebaseApp = getApps().length > 0 ? getApps()[0]! : initializeApp(firebaseConfig);
 const auth: Auth = getAuth(app);
 
-const provider = new GoogleAuthProvider();
-for (const scope of DRIVE_SCOPES) {
-  provider.addScope(scope);
+function buildGoogleProvider(options?: { selectAccount?: boolean; loginHint?: string }): GoogleAuthProvider {
+  const nextProvider = new GoogleAuthProvider();
+  for (const scope of DRIVE_SCOPES) {
+    nextProvider.addScope(scope);
+  }
+  const params: Record<string, string> = {};
+  if (options?.loginHint) {
+    params.login_hint = options.loginHint;
+  }
+  if (options?.selectAccount) {
+    params.prompt = 'select_account';
+  }
+  if (Object.keys(params).length > 0) {
+    nextProvider.setCustomParameters(params);
+  }
+  return nextProvider;
 }
-provider.setCustomParameters({
-  prompt: 'select_account',
-});
+
+export interface DriveAuthAccount {
+  email: string | null;
+  displayName?: string | null;
+  autoAuthorized?: boolean;
+}
+
+interface GisTokenResponse {
+  access_token?: string;
+  expires_in?: number;
+  error?: string;
+  error_description?: string;
+}
+
+interface GisTokenClient {
+  requestAccessToken: (overrideConfig?: { prompt?: string; hint?: string }) => void;
+}
+
+interface GoogleIdentityGlobal {
+  accounts?: {
+    oauth2?: {
+      initTokenClient: (config: {
+        client_id: string;
+        scope: string;
+        hint?: string;
+        prompt?: string;
+        callback: (response: GisTokenResponse) => void;
+        error_callback?: (error: { type?: string; message?: string }) => void;
+      }) => GisTokenClient;
+    };
+  };
+}
 
 let isSigningIn = false;
+let explicitSignedOut = false;
 let cachedAccessToken: string | null = null;
+let cachedTokenEmail: string | null = null;
+let cachedTokenExpiresAt = 0;
+let autoRenewTimer: ReturnType<typeof setTimeout> | null = null;
+let gisLoadPromise: Promise<void> | null = null;
+let activeAuthCallbacks: {
+  onSuccess?: (account: DriveAuthAccount, token: string) => void;
+  onFailure?: (user: User | null) => void;
+} = {};
 
-export function initDriveAuth(
-  onAuthSuccess?: (user: User, token: string) => void,
-  onAuthFailure?: (user: User | null) => void
-): () => void {
-  return onAuthStateChanged(auth, (user: User | null) => {
-    if (user && cachedAccessToken) {
-      onAuthSuccess?.(user, cachedAccessToken);
-    } else if (!isSigningIn) {
-      cachedAccessToken = null;
-      onAuthFailure?.(user);
+function clearAutoRenewTimer(): void {
+  if (autoRenewTimer !== null) {
+    clearTimeout(autoRenewTimer);
+    autoRenewTimer = null;
+  }
+}
+
+function isTokenFresh(): boolean {
+  return Boolean(cachedAccessToken && (cachedTokenExpiresAt === 0 || Date.now() < cachedTokenExpiresAt - 60_000));
+}
+
+function scheduleSilentRenewal(expiresInSeconds: number, loginHint?: string): void {
+  clearAutoRenewTimer();
+  const safeSeconds = Math.max(120, expiresInSeconds - 300); // renew 5 min before expiry
+  autoRenewTimer = setTimeout(() => {
+    if (explicitSignedOut || isSigningIn) return;
+    void requestSilentDriveToken(loginHint || getDriveAccountEmail() || PREFERRED_DRIVE_EMAIL)
+      .then((res) => {
+        activeAuthCallbacks.onSuccess?.(
+          {
+            email: res.email || auth.currentUser?.email || PREFERRED_DRIVE_EMAIL,
+            displayName: auth.currentUser?.displayName ?? null,
+            autoAuthorized: true,
+          },
+          res.accessToken
+        );
+      })
+      .catch(() => {
+        // Keep current session until actual 401 occurs
+      });
+  }, safeSeconds * 1000);
+}
+
+async function fetchGoogleUserEmail(accessToken: string): Promise<string | null> {
+  try {
+    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { email?: string };
+    return typeof data.email === 'string' && data.email.trim() ? data.email.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function captureOAuthHashToken(): boolean {
+  if (typeof window === 'undefined' || !window.location.hash) return false;
+  const rawHash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
+  if (!rawHash || !rawHash.includes('access_token=')) return false;
+
+  const params = new URLSearchParams(rawHash);
+  const accessToken = params.get('access_token')?.trim();
+  if (!accessToken) return false;
+
+  const expiresIn = Math.max(60, Number(params.get('expires_in') || 3600));
+  cachedAccessToken = accessToken;
+  cachedTokenExpiresAt = Date.now() + expiresIn * 1000;
+  explicitSignedOut = false;
+
+  // Strip sensitive OAuth parameters from the URL bar cleanly without reloading
+  for (const key of ['access_token', 'token_type', 'expires_in', 'scope', 'state', 'authuser', 'prompt']) {
+    params.delete(key);
+  }
+  const remainingHash = params.toString();
+  const cleanUrl = `${window.location.pathname}${window.location.search}${remainingHash ? `#${remainingHash}` : ''}`;
+  window.history.replaceState(null, '', cleanUrl);
+
+  scheduleSilentRenewal(expiresIn, PREFERRED_DRIVE_EMAIL);
+  void fetchGoogleUserEmail(accessToken).then((email) => {
+    if (email) cachedTokenEmail = email;
+  });
+  return true;
+}
+
+async function loadGisScript(): Promise<void> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    throw new Error('Google Identity Services requires a browser environment.');
+  }
+  const g = (window as unknown as { google?: GoogleIdentityGlobal }).google;
+  if (g?.accounts?.oauth2) return;
+
+  if (!gisLoadPromise) {
+    gisLoadPromise = new Promise<void>((resolve, reject) => {
+      const existing = document.querySelector<HTMLScriptElement>('script[src="https://accounts.google.com/gsi/client"]');
+      if (existing) {
+        existing.addEventListener('load', () => resolve(), { once: true });
+        existing.addEventListener('error', () => reject(new Error('Failed to load Google OAuth 2.0 client.')), {
+          once: true,
+        });
+        setTimeout(() => {
+          const loaded = (window as unknown as { google?: GoogleIdentityGlobal }).google;
+          if (loaded?.accounts?.oauth2) resolve();
+        }, 1200);
+        return;
+      }
+
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      const timer = setTimeout(() => {
+        gisLoadPromise = null;
+        reject(new Error('Timed out loading Google OAuth 2.0 client.'));
+      }, 6000);
+      script.onload = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      script.onerror = () => {
+        clearTimeout(timer);
+        gisLoadPromise = null;
+        reject(new Error('Failed to load Google OAuth 2.0 client.'));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return gisLoadPromise;
+}
+
+export async function requestSilentDriveToken(
+  loginHint: string = PREFERRED_DRIVE_EMAIL
+): Promise<{ accessToken: string; email: string | null; expiresIn: number }> {
+  const clientId = (firebaseConfig as { oAuthClientId?: string }).oAuthClientId;
+  if (!clientId) {
+    throw new Error('OAuth 2.0 Client ID is missing in firebase-applet-config.json.');
+  }
+
+  await loadGisScript();
+  const g = (window as unknown as { google?: GoogleIdentityGlobal }).google;
+  const oauth2 = g?.accounts?.oauth2;
+  if (!oauth2) {
+    throw new Error('Google OAuth 2.0 client did not initialize.');
+  }
+
+  const targetHint = loginHint.trim() || PREFERRED_DRIVE_EMAIL;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('Silent OAuth 2.0 authorization timed out.'));
+    }, 5500);
+
+    const finishError = (message: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(new Error(message));
+    };
+
+    try {
+      const client = oauth2.initTokenClient({
+        client_id: clientId,
+        scope: DRIVE_SCOPES.join(' '),
+        hint: targetHint,
+        prompt: '',
+        callback: (resp: GisTokenResponse) => {
+          if (settled) return;
+          if (resp.error || !resp.access_token) {
+            finishError(resp.error_description || resp.error || 'Silent OAuth 2.0 authorization declined.');
+            return;
+          }
+          settled = true;
+          clearTimeout(timeout);
+          const expiresIn = Math.max(60, Number(resp.expires_in || 3600));
+          cachedAccessToken = resp.access_token;
+          cachedTokenExpiresAt = Date.now() + expiresIn * 1000;
+          explicitSignedOut = false;
+
+          void fetchGoogleUserEmail(resp.access_token).then((resolvedEmail) => {
+            const finalEmail = resolvedEmail || auth.currentUser?.email || targetHint;
+            cachedTokenEmail = finalEmail;
+            scheduleSilentRenewal(expiresIn, finalEmail);
+            resolve({ accessToken: resp.access_token!, email: finalEmail, expiresIn });
+          });
+        },
+        error_callback: (err) => {
+          finishError(err?.message || err?.type || 'Silent OAuth 2.0 token request blocked.');
+        },
+      });
+      client.requestAccessToken({ prompt: '', hint: targetHint });
+    } catch (err) {
+      finishError(err instanceof Error ? err.message : 'Unable to request OAuth 2.0 token.');
     }
   });
 }
 
-export async function signInWithGoogleDrive(): Promise<{ user: User; accessToken: string }> {
+export function initDriveAuth(
+  onAuthSuccess?: (account: DriveAuthAccount, token: string) => void,
+  onAuthFailure?: (user: User | null) => void
+): () => void {
+  activeAuthCallbacks = { onSuccess: onAuthSuccess, onFailure: onAuthFailure };
+  captureOAuthHashToken();
+
+  return onAuthStateChanged(auth, (user: User | null) => {
+    if (isTokenFresh() && cachedAccessToken) {
+      if (user?.email) cachedTokenEmail = user.email;
+      onAuthSuccess?.(
+        {
+          email: user?.email || cachedTokenEmail || PREFERRED_DRIVE_EMAIL,
+          displayName: user?.displayName ?? null,
+          autoAuthorized: !user,
+        },
+        cachedAccessToken
+      );
+      return;
+    }
+
+    if (isSigningIn) return;
+
+    if (explicitSignedOut) {
+      cachedAccessToken = null;
+      cachedTokenExpiresAt = 0;
+      onAuthFailure?.(user);
+      return;
+    }
+
+    const hint = user?.email || cachedTokenEmail || PREFERRED_DRIVE_EMAIL;
+    void requestSilentDriveToken(hint)
+      .then((res) => {
+        if (explicitSignedOut) return;
+        onAuthSuccess?.(
+          {
+            email: res.email || user?.email || hint,
+            displayName: user?.displayName ?? null,
+            autoAuthorized: true,
+          },
+          res.accessToken
+        );
+      })
+      .catch(() => {
+        if (!isTokenFresh()) {
+          cachedAccessToken = null;
+          cachedTokenExpiresAt = 0;
+          onAuthFailure?.(user);
+        }
+      });
+  });
+}
+
+export async function signInWithGoogleDrive(options?: {
+  selectAccount?: boolean;
+  loginHint?: string;
+}): Promise<{ user: User; accessToken: string }> {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    explicitSignedOut = false;
+    const hint = options?.selectAccount
+      ? undefined
+      : options?.loginHint || auth.currentUser?.email || cachedTokenEmail || PREFERRED_DRIVE_EMAIL;
+    const activeProvider = buildGoogleProvider({
+      selectAccount: options?.selectAccount,
+      loginHint: hint,
+    });
+    const result = await signInWithPopup(auth, activeProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Google sign-in did not return an access token. Please try again.');
     }
     cachedAccessToken = credential.accessToken;
+    cachedTokenEmail = result.user.email || hint || PREFERRED_DRIVE_EMAIL;
+    cachedTokenExpiresAt = Date.now() + 3600 * 1000;
+    scheduleSilentRenewal(3600, cachedTokenEmail);
     return { user: result.user, accessToken: cachedAccessToken };
   } finally {
     isSigningIn = false;
@@ -74,15 +369,25 @@ export async function signInWithGoogleDrive(): Promise<{ user: User; accessToken
 }
 
 export function getDriveAccessToken(): string | null {
-  return cachedAccessToken;
+  return isTokenFresh() ? cachedAccessToken : null;
+}
+
+export function getDriveAccountEmail(): string | null {
+  return auth.currentUser?.email || cachedTokenEmail || null;
 }
 
 export function clearDriveAccessToken(): void {
+  clearAutoRenewTimer();
   cachedAccessToken = null;
+  cachedTokenExpiresAt = 0;
 }
 
 export async function signOutGoogleDrive(): Promise<void> {
+  explicitSignedOut = true;
+  clearAutoRenewTimer();
   cachedAccessToken = null;
+  cachedTokenEmail = null;
+  cachedTokenExpiresAt = 0;
   await auth.signOut();
 }
 
@@ -569,4 +874,153 @@ export async function deleteDriveFile(accessToken: string, fileId: string): Prom
     const errBody = await res.json().catch(() => null);
     throw new Error(errBody?.error?.message || `Failed to delete file (${res.status}).`);
   }
+}
+
+const DRIVE_ID_RE = /^[a-zA-Z0-9_-]{10,128}$/;
+
+export function parseDriveFileId(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  if (DRIVE_ID_RE.test(trimmed)) return trimmed;
+
+  try {
+    const parsed = new URL(trimmed);
+    const idParam = parsed.searchParams.get('id');
+    if (idParam && DRIVE_ID_RE.test(idParam)) return idParam;
+
+    const match = parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]{10,128})/);
+    if (match?.[1]) return match[1];
+  } catch {
+    const rawMatch = trimmed.match(/\/d\/([a-zA-Z0-9_-]{10,128})|[?&]id=([a-zA-Z0-9_-]{10,128})/);
+    const candidate = rawMatch?.[1] || rawMatch?.[2];
+    if (candidate && DRIVE_ID_RE.test(candidate)) return candidate;
+  }
+
+  return null;
+}
+
+export async function getDriveFileMetadata(accessToken: string, fileId: string): Promise<DriveFileItem> {
+  if (!DRIVE_ID_RE.test(fileId)) {
+    throw new Error('Invalid Google Drive file ID.');
+  }
+  const res = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,size,modifiedTime,webViewLink&supportsAllDrives=true`,
+    accessToken
+  );
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => null);
+    throw new Error(errBody?.error?.message || `Unable to inspect Google Drive file (${res.status}).`);
+  }
+  return (await res.json()) as DriveFileItem;
+}
+
+export function buildDriveStreamSource(accessToken: string, item: DriveFileItem): DriveStreamSource {
+  const fileSize = Number(item.size || 0);
+  if (!Number.isFinite(fileSize) || fileSize <= 0) {
+    throw new Error(`"${item.name}" has an unknown or empty byte size.`);
+  }
+  const parsedTime = item.modifiedTime ? Date.parse(item.modifiedTime) : NaN;
+  return {
+    fileId: item.id,
+    accessToken,
+    fileName: item.name,
+    fileSize,
+    mimeType: item.mimeType || 'application/octet-stream',
+    lastModified: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
+  };
+}
+
+export interface SaveWritableStreamLike {
+  write: (data: ArrayBuffer | Uint8Array | { type: 'write'; position: number; data: ArrayBuffer | Uint8Array }) => Promise<void>;
+  close: () => Promise<void>;
+  abort?: () => Promise<void>;
+}
+
+export type ExtractDriveResult =
+  | { kind: 'disk'; fileName: string; totalBytes: number }
+  | { kind: 'file'; file: File }
+  | { kind: 'bridge-url'; downloadUrl: string; fileName: string; sessionId: string };
+
+const MAX_BROWSER_EXTRACT_BYTES = 512 * 1024 * 1024;
+
+export async function extractDriveFileToDevice(
+  accessToken: string,
+  item: DriveFileItem,
+  writable?: SaveWritableStreamLike | null,
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal
+): Promise<ExtractDriveResult> {
+  const sizeBytes = Number(item.size || 0);
+  const isWorkspace = isGoogleWorkspaceDoc(item.mimeType);
+
+  if (writable && sizeBytes > 0 && !isWorkspace) {
+    const source = buildDriveStreamSource(accessToken, item);
+    const SLICE_BYTES = 8 * 1024 * 1024;
+    let offset = 0;
+    try {
+      while (offset < sizeBytes) {
+        if (signal?.aborted) {
+          throw new DOMException('Extraction cancelled.', 'AbortError');
+        }
+        const nextEnd = Math.min(sizeBytes, offset + SLICE_BYTES);
+        const buf = await fetchDriveRangeChecked(source, offset, nextEnd, signal);
+        await writable.write({ type: 'write', position: offset, data: buf });
+        offset = nextEnd;
+        onProgress?.(offset, sizeBytes);
+      }
+      await writable.close();
+      return { kind: 'disk', fileName: item.name, totalBytes: sizeBytes };
+    } catch (err) {
+      if (writable.abort) await writable.abort().catch(() => {});
+      throw err;
+    }
+  }
+
+  if (!isWorkspace && sizeBytes > MAX_BROWSER_EXTRACT_BYTES) {
+    let canFitInOpfs = false;
+    if ((await storageKind()) === 'opfs' && typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+      if (quota === 0 || quota - usage >= sizeBytes + 32 * 1024 * 1024) {
+        canFitInOpfs = true;
+      }
+    }
+
+    if (!canFitInOpfs) {
+      const arr = new Uint8Array(4);
+      crypto.getRandomValues(arr);
+      const sessionId = `aeth-${Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+      const res = await fetch('/api/vault/drive-bridge', {
+        method: 'POST',
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          id: sessionId,
+          fileId: item.id,
+          fileName: item.name,
+          fileSize: sizeBytes,
+          mimeType: item.mimeType || 'application/octet-stream',
+          chunkSize: 16 * 1024 * 1024,
+          ttlSeconds: 3600,
+          burnAfterDownload: false,
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => null);
+        throw new Error(errBody?.error || 'Failed to prepare Drive extraction stream.');
+      }
+      onProgress?.(sizeBytes, sizeBytes);
+      return {
+        kind: 'bridge-url',
+        downloadUrl: `/api/vault/sessions/${encodeURIComponent(sessionId)}/download`,
+        fileName: item.name,
+        sessionId,
+      };
+    }
+  }
+
+  const file = await downloadDriveFileAsFile(accessToken, item, onProgress, signal);
+  return { kind: 'file', file };
 }

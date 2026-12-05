@@ -283,9 +283,17 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
     onTabChange?.(tab);
   };
 
-  // Detect ?receive=... on initial page load and automatically connect
+  // Detect ?receive=... or ?driveBridge=1 on initial page load and automatically connect
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    if (
+      params.get('driveBridge') === '1' ||
+      params.get('externalBridge') === '1' ||
+      params.get('tab') === 'drive'
+    ) {
+      setActiveTab('drive');
+      onTabChange?.('drive');
+    }
     const rxId = params.get('receive');
     if (rxId) {
       const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
@@ -1825,14 +1833,27 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       </span>
                     </div>
                     {directDownloadUrl && (
-                      <a
-                        href={directDownloadUrl}
-                        download={receiveManifest.fileName}
-                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
-                      >
-                        <Download className="h-4 w-4" />
-                        <span>Download Directly ({formatBytes(receiveManifest.fileSize)})</span>
-                      </a>
+                      <div className="space-y-2">
+                        <a
+                          href={directDownloadUrl}
+                          download={receiveManifest.fileName}
+                          className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 whitespace-nowrap dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-white"
+                        >
+                          <Download className="h-4 w-4" />
+                          <span>Download Directly ({formatBytes(receiveManifest.fileSize)})</span>
+                        </a>
+                        {!supportsFileSystemAccess && (
+                          <a
+                            href={`${window.location.origin}/?receive=${encodeURIComponent(receiveManifest.sessionId)}${receiveKey ? `#key=${encodeURIComponent(receiveKey)}` : ''}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            <span>Open in Full Browser Tab to Save Directly to Disk</span>
+                          </a>
+                        )}
+                      </div>
                     )}
                     {receivedBlobUrl && (
                       <div className="space-y-2.5">
@@ -1995,14 +2016,20 @@ export function TransferConsole({ requestedTab, onTabChange }: TransferConsolePr
                       <td className="py-3.5 pl-4 text-right">
                         <div className="inline-flex items-center gap-2">
                           {!s.encrypted && (
-                            <a
-                              href={`/api/vault/sessions/${encodeURIComponent(s.id)}/download`}
-                              download={s.fileName}
-                              className="inline-flex items-center gap-1 rounded-md bg-blue-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap dark:bg-blue-600 dark:hover:bg-blue-500"
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReceiveInput(s.id);
+                                setReceiveKey(null);
+                                setReceiveMode('vault');
+                                switchTab('receive');
+                                void startReceiving('vault', s.id, null, supportsFileSystemAccess, true);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md bg-blue-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer dark:bg-blue-600 dark:hover:bg-blue-500"
                             >
                               <Download className="h-3 w-3" />
                               <span>Download</span>
-                            </a>
+                            </button>
                           )}
                           <button
                             type="button"

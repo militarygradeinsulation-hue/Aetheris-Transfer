@@ -353,15 +353,16 @@ self.onmessage = async (event: MessageEvent) => {
       };
       self.postMessage({ type: 'vault-session', session });
 
-      if (!streamToDisk && !session.encrypted) {
-        let shouldDirectStream = session.sourceType === 'drive-bridge' || session.fileSize > 512 * 1024 * 1024;
-        if (!shouldDirectStream && navigator.storage?.estimate) {
+      if (!streamToDisk && !session.encrypted && session.fileSize > 512 * 1024 * 1024) {
+        let hasOpfsRoom = false;
+        const canOpfs = typeof navigator !== 'undefined' && Boolean(navigator.storage?.getDirectory);
+        if (canOpfs && navigator.storage?.estimate) {
           const { quota = 0, usage = 0 } = await navigator.storage.estimate();
-          if (quota > 0 && quota - usage < session.fileSize) {
-            shouldDirectStream = true;
+          if (quota === 0 || quota - usage >= session.fileSize + 32 * 1024 * 1024) {
+            hasOpfsRoom = true;
           }
         }
-        if (shouldDirectStream) {
+        if (!hasOpfsRoom) {
           self.postMessage({
             type: 'vault-download-done',
             blob: null,
