@@ -28,6 +28,7 @@ import {
   uploadBlobToGoogleDrive,
   type DriveFileItem,
 } from '../utils/googleDriveAuth';
+import { isStudioMedia, sendDriveToVerbatim } from '../utils/verbatimBridge';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface GoogleDrivePanelProps {
@@ -58,12 +59,15 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
   const [pendingMutation, setPendingMutation] = useState<PendingMutation | null>(null);
   const [mutating, setMutating] = useState<boolean>(false);
 
+  const studioStop = useRef<(() => void) | null>(null);
+  const [studioBusy, setStudioBusy] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const transferAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
       transferAbortRef.current?.abort();
+      studioStop.current?.();
     };
   }, []);
 
@@ -128,6 +132,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
   };
 
   const handleLogout = async () => {
+    studioStop.current?.(); studioStop.current = null; setStudioBusy(false);
     await signOutGoogleDrive();
     setUser(null);
     setFiles([]);
@@ -139,6 +144,25 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void loadFiles(searchQuery);
+  };
+
+  const handleSendToStudio = (item: DriveFileItem) => {
+    const accessToken = getDriveAccessToken();
+    if (!accessToken) { setNeedsAuth(true); return; }
+    studioStop.current?.();
+    setDriveError(null); setDriveSuccess(null); setStudioBusy(true);
+    try {
+      studioStop.current = sendDriveToVerbatim({
+        fileId: item.id, accessToken, fileName: item.name, fileSize: Number(item.size),
+        mimeType: item.mimeType, lastModified: Date.parse(item.modifiedTime || '') || 0,
+      }, message => {
+        setDriveSuccess(message);
+        if (/saved in|cancelled|closed|expired/i.test(message)) setStudioBusy(false);
+      });
+    } catch (err) {
+      setStudioBusy(false);
+      setDriveError(err instanceof Error ? err.message : 'Studio connection failed.');
+    }
   };
 
   const handlePullForTransfer = async (item: DriveFileItem) => {
@@ -357,6 +381,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
               </button>
             </form>
 
+            {studioBusy && <button type="button" onClick={() => { studioStop.current?.(); studioStop.current = null; setStudioBusy(false); setDriveSuccess('Studio transfer stopped.'); }} className="rounded-md border px-3 py-2 text-xs">Cancel Studio transfer</button>}
             <div>
               <input
                 ref={uploadInputRef}
@@ -474,6 +499,7 @@ export function GoogleDrivePanel({ onSendFileFromDrive }: GoogleDrivePanelProps)
                               <Send className="h-3 w-3" />
                               <span>Send with Aetheris</span>
                             </button>
+                            {isStudioMedia(item.name, item.mimeType, sizeBytes) && <button type="button" disabled={studioBusy} onClick={() => handleSendToStudio(item)} className="inline-flex items-center gap-1 rounded-md bg-blue-700 px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 whitespace-nowrap"><Send className="h-3 w-3" />Send to Verbatim Studio</button>}
                             {isSafeExternalUrl(item.webViewLink) && (
                               <a
                                 href={item.webViewLink}
